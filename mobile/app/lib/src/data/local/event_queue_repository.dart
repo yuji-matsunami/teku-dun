@@ -104,7 +104,9 @@ class EventQueueRepository {
   /// its payload is replaced, and it is pending again whatever state it was in
   /// (even sent, or being sent right now), so the server's copy gets
   /// overwritten. [start] and [end] must stay the same across revisions; the
-  /// server rejects changes to them.
+  /// server rejects changes to them. A different [start] is refused here, but
+  /// a different [end] is not noticed: it is kept only in the payload, which
+  /// is replaced as given.
   ///
   /// If there is no such event, a new one is added at revision 1, under
   /// [eventId] if given.
@@ -114,7 +116,8 @@ class EventQueueRepository {
   ///
   /// Throws an [ArgumentError] if [sessionId] was not queued with
   /// [enqueueSession], if [eventId] belongs to something other than a steps
-  /// event of [sessionId], or if [eventId] is not queued but another steps
+  /// event of [sessionId], if [eventId] is queued but its interval starts at a
+  /// time other than [start], or if [eventId] is not queued but another steps
   /// event already starts at [start].
   Future<String> upsertSteps({
     required String sessionId,
@@ -160,6 +163,17 @@ class EventQueueRepository {
           eventId,
           'eventId',
           'is not a steps event of session $sessionId',
+        );
+      }
+      // Events are found by interval through `captured_at`, which this update
+      // leaves alone. Letting the start change would make the payload and the
+      // lookup disagree, and a second row could be added for the new interval.
+      if (!existing.capturedAt.isAtSameMomentAs(startUtc)) {
+        throw ArgumentError.value(
+          start,
+          'start',
+          'differs from ${existing.capturedAt.toIso8601String()}, the start '
+              'of steps event ${existing.id}',
         );
       }
       await (_database.update(

@@ -441,6 +441,54 @@ void main() {
       expect(await database.select(database.queuedEvents).get(), before);
     });
 
+    test('既存のeventIdに別の開始時刻を渡すとArgumentErrorになり、何も変えない', () async {
+      final sessionId = await enqueueSession();
+      final id = await upsertSteps(sessionId, minute: 1, steps: 10);
+      final before = await database.select(database.queuedEvents).get();
+
+      await expectLater(
+        upsertSteps(sessionId, eventId: id, minute: 2, steps: 25),
+        throwsArgumentError,
+      );
+
+      expect(await database.select(database.queuedEvents).get(), before);
+    });
+
+    test('別の行がある区間の開始時刻を既存のeventIdに渡しても、どの行も変えない', () async {
+      final sessionId = await enqueueSession();
+      final first = await upsertSteps(sessionId, minute: 1, steps: 10);
+      await upsertSteps(sessionId, minute: 2, steps: 20);
+      await accept(first);
+      final before = await database.select(database.queuedEvents).get();
+
+      await expectLater(
+        upsertSteps(sessionId, eventId: first, minute: 2, steps: 25),
+        throwsArgumentError,
+      );
+
+      expect(await database.select(database.queuedEvents).get(), before);
+    });
+
+    test('UTC以外のDateTimeで渡しても、同じ瞬間の開始時刻ならeventIdの行を更新できる', () async {
+      final sessionId = await enqueueSession();
+      final id = await upsertSteps(sessionId, minute: 1, steps: 10);
+
+      // The upsertSteps helper always passes UTC values, so call the
+      // repository directly.
+      final again = await repository.upsertSteps(
+        sessionId: sessionId,
+        eventId: id,
+        start: sessionStart.add(const Duration(minutes: 1)).toLocal(),
+        end: sessionStart.add(const Duration(minutes: 2)).toLocal(),
+        steps: 25,
+      );
+
+      expect(again, id);
+      final row = await _row(database, id);
+      expect(row.revision, 2);
+      expect(_payload(row)['steps'], 25);
+    });
+
     test('同じ区間の保存が同時に呼ばれても、行は1つのまま更新する', () async {
       final sessionId = await enqueueSession();
 
