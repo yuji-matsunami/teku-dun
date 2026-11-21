@@ -1,0 +1,580 @@
+import 'dart:async';
+import 'dart:ui' show AppLifecycleState;
+
+import 'package:fake_async/fake_async.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:teku_dun/src/sync/event_resend_scheduler.dart';
+import 'package:teku_dun/src/sync/event_resend_service.dart';
+import 'package:teku_dun/src/sync/network_signal.dart';
+
+/// A service that records its calls and answers as told.
+class _FakeService implements EventResendService {
+  /// The calls so far, in order: 'recover' and 'resend'.
+  final calls = <String>[];
+
+  /// While set, [recoverInterrupted] does not finish until it is completed.
+  Completer<int>? recovering;
+
+  /// Answers the [call]th call (counting from 1) to [resendPending].
+  Future<ResendReport> Function(int call) onResend = _answerNothingToSend;
+
+  static Future<ResendReport> _answerNothingToSend(int call) async {
+    return const ResendReport();
+  }
+
+  int get resendCount => calls.where((call) => call == 'resend').length;
+
+  @override
+  Future<int> recoverInterrupted() {
+    calls.add('recover');
+    return recovering?.future ?? Future<int>.value(0);
+  }
+
+  @override
+  Future<ResendReport> resendPending() {
+    calls.add('resend');
+    return onResend(resendCount);
+  }
+}
+
+class _FakeNetwork implements NetworkSignal {
+  final controller = StreamController<void>.broadcast();
+
+  @override
+  Stream<void> get onOnline => controller.stream;
+
+  void goOnline() => controller.add(null);
+}
+
+void main() {
+  late _FakeService service;
+  late _FakeNetwork network;
+
+  setUp(() {
+    service = _FakeService();
+    network = _FakeNetwork();
+  });
+
+  /// Starts [scheduler] and lets the startup work finish.
+  void start(FakeAsync async, EventResendScheduler scheduler) {
+    scheduler.start();
+    async.flushMicrotasks();
+  }
+
+  /// A pass that is cut short.
+  const interrupted = ResendReport(interrupted: true);
+
+  group('start', () {
+    test('sendingの行を戻してから、1回目の再送を始める', () {
+      fakeAsync((async) {
+        service.recovering = Completer<int>();
+
+        EventResendScheduler(service, network).start();
+        async.flushMicrotasks();
+        expect(service.calls, ['recover']);
+
+        service.recovering!.complete(2);
+        async.flushMicrotasks();
+        expect(service.calls, ['recover', 'resend']);
+      });
+    });
+
+    test('通信復帰の購読は、sendingの行を戻した後に始める', () {
+      fakeAsync((async) {
+        service.recovering = Completer<int>();
+
+        EventResendScheduler(service, network).start();
+        async.flushMicrotasks();
+        expect(network.controller.hasListener, isFalse);
+
+        service.recovering!.complete(0);
+        async.flushMicrotasks();
+        expect(network.controller.hasListener, isTrue);
+      });
+    });
+
+    test('1回目の再送が終わるのを待たずに完了する', () {
+      fakeAsync((async) {
+        service.onResend = (_) => Completer<ResendReport>().future;
+        var completed = false;
+
+        EventResendScheduler(
+          service,
+          network,
+        ).start().then((_) => completed = true);
+        async.flushMicrotasks();
+
+        expect(service.resendCount, 1);
+        expect(completed, isTrue);
+      });
+    });
+
+    test('2回呼ぶとStateErrorになり、やり直しはしない', () {
+      fakeAsync((async) {
+        final scheduler = EventResendScheduler(service, network);
+        start(async, scheduler);
+        Object? error;
+
+        scheduler.start().catchError((Object e) => error = e);
+        async.flushMicrotasks();
+
+        expect(error, isA<StateError>());
+        expect(service.calls, ['recover', 'resend']);
+      });
+    });
+
+    test('sendingの行を戻せなかったら、そのエラーでstartも失敗し、何も始めない', () {
+      fakeAsync((async) {
+        service.recovering = Completer<int>();
+        Object? error;
+        EventResendScheduler(
+          service,
+          network,
+        ).start().catchError((Object e) => error = e);
+
+        service.recovering!.completeError(StateError('database is locked'));
+        async.flushMicrotasks();
+        network.goOnline();
+        async.elapse(const Duration(minutes: 10));
+
+        expect(error, isA<StateError>());
+        expect(service.calls, ['recover']);
+        expect(network.controller.hasListener, isFalse);
+      });
+    });
+
+    test('sendingの行を戻している間にdisposeされたら、何も始めずに終わる', () {
+      fakeAsync((async) {
+        service.recovering = Completer<int>();
+        final scheduler = EventResendScheduler(service, network);
+        scheduler.start();
+        async.flushMicrotasks();
+
+        scheduler.dispose();
+        service.recovering!.complete(0);
+        async.elapse(const Duration(minutes: 10));
+
+        expect(service.calls, ['recover']);
+        expect(network.controller.hasListener, isFalse);
+      });
+    });
+  });
+
+  group('再送のきっかけ', () {
+    test('startの後、1分ごとに再送する', () {
+      fakeAsync((async) {
+        start(async, EventResendScheduler(service, network));
+        expect(service.resendCount, 1);
+
+        async.elapse(const Duration(seconds: 59));
+        expect(service.resendCount, 1);
+        async.elapse(const Duration(seconds: 1));
+        expect(service.resendCount, 2);
+        async.elapse(const Duration(minutes: 1));
+        expect(service.resendCount, 3);
+      });
+    });
+
+    test('periodicIntervalを指定できる', () {
+      fakeAsync((async) {
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: const Duration(seconds: 10),
+        );
+        start(async, scheduler);
+
+        async.elapse(const Duration(seconds: 9));
+        expect(service.resendCount, 1);
+        async.elapse(const Duration(seconds: 1));
+        expect(service.resendCount, 2);
+        async.elapse(const Duration(seconds: 10));
+        expect(service.resendCount, 3);
+      });
+    });
+
+    test('通信が復帰したら、タイマーを待たずに再送する', () {
+      fakeAsync((async) {
+        start(async, EventResendScheduler(service, network));
+
+        network.goOnline();
+        async.flushMicrotasks();
+        expect(service.resendCount, 2);
+
+        network.goOnline();
+        async.flushMicrotasks();
+        expect(service.resendCount, 3);
+      });
+    });
+
+    test('resumedで再送し、定期タイマーを動かし直す', () {
+      fakeAsync((async) {
+        final scheduler = EventResendScheduler(service, network);
+        start(async, scheduler);
+        scheduler.handleLifecycle(AppLifecycleState.paused);
+        async.elapse(const Duration(minutes: 5));
+        expect(service.resendCount, 1);
+
+        scheduler.handleLifecycle(AppLifecycleState.resumed);
+        async.flushMicrotasks();
+        expect(service.resendCount, 2);
+
+        async.elapse(const Duration(seconds: 59));
+        expect(service.resendCount, 2);
+        async.elapse(const Duration(seconds: 1));
+        expect(service.resendCount, 3);
+      });
+    });
+
+    for (final state in [
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.detached,
+    ]) {
+      test('$stateになったら、定期タイマーを止めて再送しない', () {
+        fakeAsync((async) {
+          final scheduler = EventResendScheduler(service, network);
+          start(async, scheduler);
+
+          scheduler.handleLifecycle(state);
+          async.elapse(const Duration(minutes: 10));
+
+          expect(service.resendCount, 1);
+        });
+      });
+    }
+
+    test('inactiveでは何も変えず、定期タイマーも動き続ける', () {
+      fakeAsync((async) {
+        final scheduler = EventResendScheduler(service, network);
+        start(async, scheduler);
+
+        scheduler.handleLifecycle(AppLifecycleState.inactive);
+        async.flushMicrotasks();
+        expect(service.resendCount, 1);
+
+        async.elapse(const Duration(minutes: 1));
+        expect(service.resendCount, 2);
+      });
+    });
+
+    test('バックグラウンドの間は、通信が復帰しても再送しない', () {
+      fakeAsync((async) {
+        final scheduler = EventResendScheduler(service, network);
+        start(async, scheduler);
+        scheduler.handleLifecycle(AppLifecycleState.paused);
+
+        network.goOnline();
+        async.flushMicrotasks();
+        expect(service.resendCount, 1);
+
+        scheduler.handleLifecycle(AppLifecycleState.resumed);
+        async.flushMicrotasks();
+        expect(service.resendCount, 2);
+      });
+    });
+
+    test('startの前のライフサイクルの通知は無視する', () {
+      fakeAsync((async) {
+        final scheduler = EventResendScheduler(service, network);
+
+        scheduler.handleLifecycle(AppLifecycleState.resumed);
+        async.elapse(const Duration(minutes: 10));
+
+        expect(service.calls, isEmpty);
+      });
+    });
+
+    test('resendNowはバックグラウンドでも送り、サービスのレポートを返す', () {
+      fakeAsync((async) {
+        final scheduler = EventResendScheduler(service, network);
+        start(async, scheduler);
+        scheduler.handleLifecycle(AppLifecycleState.paused);
+        service.onResend = (_) async => const ResendReport(sent: 3);
+        ResendReport? report;
+
+        scheduler.resendNow().then((value) => report = value);
+        async.flushMicrotasks();
+
+        expect(report, const ResendReport(sent: 3));
+        expect(service.resendCount, 2);
+      });
+    });
+  });
+
+  group('バックオフ', () {
+    // These tests push the periodic timer far out so that only the retries
+    // that follow a cut-short pass are seen.
+    const farOff = Duration(days: 1);
+
+    /// Checks that the next pass starts exactly after each of [delays], one
+    /// after the other, starting from the time of the call.
+    void expectRetriesAfter(FakeAsync async, List<int> delays) {
+      var count = service.resendCount;
+      for (final seconds in delays) {
+        async.elapse(
+          Duration(seconds: seconds) - const Duration(milliseconds: 1),
+        );
+        expect(service.resendCount, count, reason: 'before $seconds s');
+        async.elapse(const Duration(milliseconds: 1));
+        expect(service.resendCount, ++count, reason: 'after $seconds s');
+      }
+    }
+
+    test('打ち切られたら5秒後に再送し、続けて打ち切られるたびに倍にして、5分で止める', () {
+      fakeAsync((async) {
+        service.onResend = (_) async => interrupted;
+        start(
+          async,
+          EventResendScheduler(service, network, periodicInterval: farOff),
+        );
+
+        expectRetriesAfter(async, [5, 10, 20, 40, 80, 160, 300, 300]);
+      });
+    });
+
+    test('初期値と上限を指定できる', () {
+      fakeAsync((async) {
+        service.onResend = (_) async => interrupted;
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: farOff,
+          initialBackoff: const Duration(seconds: 2),
+          maxBackoff: const Duration(seconds: 10),
+        );
+        start(async, scheduler);
+
+        expectRetriesAfter(async, [2, 4, 8, 10, 10]);
+      });
+    });
+
+    test('打ち切られずに終わったら予約せず、次に打ち切られたときは初期値からやり直す', () {
+      fakeAsync((async) {
+        service.onResend = (call) async =>
+            call <= 3 ? interrupted : const ResendReport();
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: farOff,
+        );
+        start(async, scheduler);
+        expectRetriesAfter(async, [5, 10, 20]);
+        expect(service.resendCount, 4);
+
+        async.elapse(const Duration(hours: 1));
+        expect(service.resendCount, 4);
+
+        service.onResend = (_) async => interrupted;
+        scheduler.resendNow();
+        async.flushMicrotasks();
+        expect(service.resendCount, 5);
+        expectRetriesAfter(async, [5, 10]);
+      });
+    });
+
+    final triggers = <String, void Function(EventResendScheduler)>{
+      '通信復帰の合図': (_) => network.goOnline(),
+      'resendNow': (scheduler) => scheduler.resendNow(),
+      'resumed': (scheduler) =>
+          scheduler.handleLifecycle(AppLifecycleState.resumed),
+    };
+    for (final MapEntry(key: name, value: trigger) in triggers.entries) {
+      test('予約中に$nameで再送したら、予約は取り消される', () {
+        fakeAsync((async) {
+          // The first pass is cut short and a retry is set for 5 s later; the
+          // pass that the trigger starts at 2 s is not.
+          service.onResend = (call) async =>
+              call == 1 ? interrupted : const ResendReport();
+          final scheduler = EventResendScheduler(
+            service,
+            network,
+            periodicInterval: farOff,
+          );
+          start(async, scheduler);
+          async.elapse(const Duration(seconds: 2));
+
+          trigger(scheduler);
+          async.flushMicrotasks();
+          expect(service.resendCount, 2);
+
+          async.elapse(const Duration(minutes: 10));
+          expect(service.resendCount, 2);
+        });
+      });
+    }
+
+    test('別のきっかけで始めた回がまだ終わっていなくても、再送を予約した時刻には何もしない', () {
+      fakeAsync((async) {
+        final secondPass = Completer<ResendReport>();
+        service.onResend = (call) => switch (call) {
+          1 => Future.value(interrupted),
+          2 => secondPass.future,
+          _ => Future.value(const ResendReport()),
+        };
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: farOff,
+        );
+        start(async, scheduler);
+        async.elapse(const Duration(seconds: 2));
+
+        // The second pass is still running when the 5 s retry would be due.
+        network.goOnline();
+        async.elapse(const Duration(seconds: 10));
+        expect(service.resendCount, 2);
+
+        secondPass.complete(const ResendReport());
+        async.elapse(const Duration(minutes: 10));
+        expect(service.resendCount, 2);
+      });
+    });
+
+    test('予約中に定期タイマーの回が来たら、予約は取り消される', () {
+      fakeAsync((async) {
+        service.onResend = (_) async => interrupted;
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: const Duration(seconds: 8),
+        );
+        start(async, scheduler);
+        // Passes at 0 s and, after the 5 s retry, at 5 s; the next retry is
+        // set for 15 s.
+        async.elapse(const Duration(seconds: 5));
+        expect(service.resendCount, 2);
+
+        async.elapse(const Duration(seconds: 3));
+        expect(service.resendCount, 3);
+
+        // The retry that was set for 15 s is gone; the next pass is the
+        // periodic one at 16 s.
+        async.elapse(const Duration(seconds: 7, milliseconds: 500));
+        expect(service.resendCount, 3);
+        async.elapse(const Duration(milliseconds: 500));
+        expect(service.resendCount, 4);
+      });
+    });
+
+    test('サービスが例外を投げても止まらず、打ち切りと同じようにバックオフして再送する', () {
+      fakeAsync((async) {
+        service.onResend = (call) => call == 1
+            ? Future<ResendReport>.error(StateError('database is locked'))
+            : Future<ResendReport>.value(const ResendReport());
+        start(async, EventResendScheduler(service, network));
+        expect(service.resendCount, 1);
+
+        async.elapse(const Duration(seconds: 4, milliseconds: 999));
+        expect(service.resendCount, 1);
+        async.elapse(const Duration(milliseconds: 1));
+        expect(service.resendCount, 2);
+
+        // The periodic timer is still running.
+        async.elapse(const Duration(seconds: 55));
+        expect(service.resendCount, 3);
+      });
+    });
+
+    test('resendNowはサービスの例外をそのまま投げ、次の再送は予約する', () {
+      fakeAsync((async) {
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: farOff,
+        );
+        start(async, scheduler);
+        service.onResend = (call) => call == 2
+            ? Future<ResendReport>.error(StateError('database is locked'))
+            : Future<ResendReport>.value(const ResendReport());
+        Object? error;
+
+        scheduler.resendNow().catchError((Object e) {
+          error = e;
+          return const ResendReport();
+        });
+        async.flushMicrotasks();
+
+        expect(error, isA<StateError>());
+        expectRetriesAfter(async, [5]);
+      });
+    });
+
+    test('予約済みの再送は、バックグラウンドに入ると取り消される', () {
+      fakeAsync((async) {
+        service.onResend = (_) async => interrupted;
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: farOff,
+        );
+        start(async, scheduler);
+        async.elapse(const Duration(seconds: 2));
+
+        scheduler.handleLifecycle(AppLifecycleState.paused);
+        async.elapse(const Duration(minutes: 10));
+
+        expect(service.resendCount, 1);
+      });
+    });
+
+    test('バックグラウンドで終わった回は、打ち切られていても再送を予約しない', () {
+      fakeAsync((async) {
+        final firstPass = Completer<ResendReport>();
+        service.onResend = (call) =>
+            call == 1 ? firstPass.future : Future.value(const ResendReport());
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: farOff,
+        );
+        start(async, scheduler);
+        scheduler.handleLifecycle(AppLifecycleState.paused);
+
+        firstPass.complete(interrupted);
+        async.elapse(const Duration(minutes: 10));
+        expect(service.resendCount, 1);
+
+        scheduler.handleLifecycle(AppLifecycleState.resumed);
+        async.flushMicrotasks();
+        expect(service.resendCount, 2);
+      });
+    });
+  });
+
+  group('dispose', () {
+    test('通信復帰の購読と、定期タイマー・予約済みの再送を止める', () {
+      fakeAsync((async) {
+        service.onResend = (_) async => interrupted;
+        final scheduler = EventResendScheduler(service, network);
+        start(async, scheduler);
+        expect(network.controller.hasListener, isTrue);
+
+        scheduler.dispose();
+        async.flushMicrotasks();
+        expect(network.controller.hasListener, isFalse);
+
+        network.goOnline();
+        scheduler.handleLifecycle(AppLifecycleState.resumed);
+        async.elapse(const Duration(minutes: 10));
+        expect(service.resendCount, 1);
+      });
+    });
+
+    test('disposeの後に終わった回は、打ち切られていても再送を予約しない', () {
+      fakeAsync((async) {
+        final firstPass = Completer<ResendReport>();
+        service.onResend = (_) => firstPass.future;
+        final scheduler = EventResendScheduler(service, network);
+        start(async, scheduler);
+        scheduler.dispose();
+
+        firstPass.complete(interrupted);
+        async.elapse(const Duration(minutes: 10));
+
+        expect(service.resendCount, 1);
+      });
+    });
+  });
+}
