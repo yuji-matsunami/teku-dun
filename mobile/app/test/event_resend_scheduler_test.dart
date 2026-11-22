@@ -208,6 +208,20 @@ void main() {
       });
     });
 
+    test('通信の合図がエラーを流しても止まらず、その後の復帰でも再送する', () {
+      fakeAsync((async) {
+        start(async, EventResendScheduler(service, network));
+
+        network.controller.addError(StateError('connectivity failed'));
+        async.flushMicrotasks();
+        expect(service.resendCount, 1);
+
+        network.goOnline();
+        async.flushMicrotasks();
+        expect(service.resendCount, 2);
+      });
+    });
+
     test('resumedで再送し、定期タイマーを動かし直す', () {
       fakeAsync((async) {
         final scheduler = EventResendScheduler(service, network);
@@ -432,28 +446,29 @@ void main() {
       });
     });
 
-    test('予約中に定期タイマーの回が来たら、予約は取り消される', () {
+    test('再送を予約している間は、定期タイマーでは再送しない', () {
       fakeAsync((async) {
         service.onResend = (_) async => interrupted;
-        final scheduler = EventResendScheduler(
-          service,
-          network,
-          periodicInterval: const Duration(seconds: 8),
-        );
-        start(async, scheduler);
-        // Passes at 0 s and, after the 5 s retry, at 5 s; the next retry is
-        // set for 15 s.
+        start(async, EventResendScheduler(service, network));
+
+        // With the default 1 minute timer, only the retries start passes.
+        expectRetriesAfter(async, [5, 10, 20, 40, 80, 160, 300, 300]);
+      });
+    });
+
+    test('打ち切られずに終わった後は、定期タイマーでまた再送する', () {
+      fakeAsync((async) {
+        service.onResend = (call) async =>
+            call == 1 ? interrupted : const ResendReport();
+        start(async, EventResendScheduler(service, network));
+
         async.elapse(const Duration(seconds: 5));
         expect(service.resendCount, 2);
 
-        async.elapse(const Duration(seconds: 3));
+        // The periodic timer has run since start, so it fires at 60 s.
+        async.elapse(const Duration(seconds: 55));
         expect(service.resendCount, 3);
-
-        // The retry that was set for 15 s is gone; the next pass is the
-        // periodic one at 16 s.
-        async.elapse(const Duration(seconds: 7, milliseconds: 500));
-        expect(service.resendCount, 3);
-        async.elapse(const Duration(milliseconds: 500));
+        async.elapse(const Duration(minutes: 1));
         expect(service.resendCount, 4);
       });
     });

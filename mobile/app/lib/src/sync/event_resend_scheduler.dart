@@ -26,9 +26,10 @@ class EventResendScheduler {
   /// happens again, up to [maxBackoff]. A pass that is not cut short starts
   /// over from [initialBackoff]. There is no limit on the number of retries.
   ///
-  /// The periodic timer is not held back by the backoff, so a pass starts at
-  /// least every [periodicInterval] in the foreground, whatever the backoff
-  /// has grown to.
+  /// While a retry is scheduled, the periodic timer does not start passes,
+  /// so the wait really grows to [maxBackoff] while the server stays out of
+  /// reach. Coming online, returning to the foreground and [resendNow] still
+  /// start a pass at once, in place of the scheduled retry.
   EventResendScheduler(
     this._service,
     this._network, {
@@ -74,9 +75,14 @@ class EventResendScheduler {
 
     _phase = _Phase.running;
     _foreground = true;
-    _onlineSubscription = _network.onOnline.listen((_) {
-      if (_foreground) _startPass();
-    });
+    _onlineSubscription = _network.onOnline.listen(
+      (_) {
+        if (_foreground) _startPass();
+      },
+      // The signal is only a hint, and the periodic timer and the other
+      // triggers still work without it.
+      onError: (Object _) {},
+    );
     _startPeriodicTimer();
     _startPass();
   }
@@ -135,7 +141,11 @@ class EventResendScheduler {
 
   void _startPeriodicTimer() {
     _periodicTimer?.cancel();
-    _periodicTimer = Timer.periodic(_periodicInterval, (_) => _startPass());
+    _periodicTimer = Timer.periodic(_periodicInterval, (_) {
+      // A scheduled retry means the last pass was cut short; the backoff
+      // decides when to try again.
+      if (_backoffTimer == null) _startPass();
+    });
   }
 
   /// Starts a pass for a trigger of the scheduler's own, where nobody is
