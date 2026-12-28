@@ -1051,6 +1051,37 @@ void main() {
       expect(await nextIds(), [second, first]);
     });
 
+    test('送信を試みた行は、キューに入れたのが古くても、試みた時刻で先頭に来る', () async {
+      final rows = StreamIterator(repository.watchRecent());
+      addTearDown(rows.cancel);
+      Future<List<String>> nextIds() async {
+        expect(await rows.moveNext(), isTrue);
+        return [for (final row in rows.current) row.id];
+      }
+
+      expect(await nextIds(), isEmpty);
+      final session = await enqueueSession();
+      expect(await nextIds(), [session]);
+      now = now.add(const Duration(seconds: 1));
+      final first = await enqueueLocation(session, second: 5);
+      expect(await nextIds(), [first, session]);
+      now = now.add(const Duration(seconds: 1));
+      final second = await enqueueLocation(session, second: 6);
+      expect(await nextIds(), [second, first, session]);
+
+      // The oldest row fails: it was just attempted, so it comes first.
+      now = now.add(const Duration(seconds: 1));
+      final sending = await claim(session);
+      expect(await nextIds(), [second, first, session]);
+      await repository.markRetryable(session, sending.revision, 'HTTP 503');
+      expect(await nextIds(), [session, second, first]);
+
+      // A row that is sent counts from when it was sent, too.
+      now = now.add(const Duration(seconds: 1));
+      await accept(first);
+      expect(await nextIds(), [first, session, second]);
+    });
+
     test('limitを省くと20件まで流す', () async {
       final session = await enqueueSession();
       for (var i = 0; i < 24; i++) {

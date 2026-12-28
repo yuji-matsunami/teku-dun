@@ -131,7 +131,10 @@ class _EventQueuePageState extends ConsumerState<EventQueuePage> {
                   ),
                 ),
               const SizedBox(height: 16),
-              const _Section(title: '最近のイベント（新しい順）', child: _RecentEvents()),
+              const _Section(
+                title: '最近のイベント（作成・送信の新しい順）',
+                child: _RecentEvents(),
+              ),
             ],
           ),
         ),
