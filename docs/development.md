@@ -16,7 +16,7 @@
 | OpenAPI | `openapi/openapi.yaml` | Go/Dartクライアントの契約 |
 | Go API | `api/` | `/healthz` と `/readyz` |
 | Dart APIクライアント | `mobile/packages/api_client/` | OpenAPIから生成した型付きクライアント |
-| Flutterアプリ | `mobile/app/` | Androidの疎通確認画面 |
+| Flutterアプリ | `mobile/app/` | Androidの疎通確認画面、イベントキューの確認用画面 |
 
 ## 前提ツール
 
@@ -149,6 +149,11 @@ Androidエミュレータの`10.0.2.2`は、開発Macのloopback（`127.0.0.1`�
 API is healthy
 The health check returned OK.
 ```
+
+ヘルスチェック画面の右上のアイコンから、端末内のイベントキューの確認用画面を開けます。
+機内モードで集めたイベントが再起動後も残り、通信が戻ると再送されることを確かめる
+手順は、[M0-I2 Drift によるイベント保存と再送キューの検証](verification/m0-i2-event-queue.md)
+を参照してください。
 
 ### Android実機
 
