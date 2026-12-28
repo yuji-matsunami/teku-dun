@@ -554,7 +554,7 @@ void main() {
       );
     });
 
-    test('404と429のほかの4xxは、rejectedにする', () async {
+    test('404・408・429のほかの4xxは、rejectedにする', () async {
       for (final status in [401, 403, 405, 410, 413, 415, 422, 451, 499]) {
         client.failure = _badResponse(status);
 
@@ -564,8 +564,8 @@ void main() {
       }
     });
 
-    test('429と、503を含む5xxは、一時失敗として扱う', () async {
-      for (final status in [429, 500, 501, 502, 503, 504, 599]) {
+    test('408と429と、503を含む5xxは、一時失敗として扱う', () async {
+      for (final status in [408, 429, 500, 501, 502, 503, 504, 599]) {
         client.failure = _badResponse(status);
 
         final result = await sender.send(validSession());
