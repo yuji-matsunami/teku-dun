@@ -128,4 +128,20 @@ void main() {
 
     expect(network.controller.hasListener, isFalse);
   });
+
+  test('合成イベントの生成器は、appDatabaseProviderのデータベースのキューに追加する', () async {
+    final container = ProviderContainer.test(
+      overrides: [appDatabaseProvider.overrideWithValue(database)],
+    );
+
+    await container.read(syntheticWalkGeneratorProvider).enqueueWalk();
+
+    expect(
+      await container
+          .read(eventQueueRepositoryProvider)
+          .watchStatusCounts()
+          .first,
+      containsPair(QueuedEventStatus.pending, 10),
+    );
+  });
 }
