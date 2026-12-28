@@ -374,6 +374,23 @@ class EventQueueRepository {
     });
   }
 
+  /// Emits the [limit] rows queued most recently, newest first, again whenever
+  /// a row changes.
+  ///
+  /// Rows queued at the same moment are ordered by [QueuedEvent.capturedAt],
+  /// latest first, and then by id, so that the order does not change between
+  /// emissions.
+  Stream<List<QueuedEvent>> watchRecent({int limit = 20}) {
+    return (_database.select(_events)
+          ..orderBy([
+            (t) => OrderingTerm.desc(t.createdAt),
+            (t) => OrderingTerm.desc(t.capturedAt),
+            (t) => OrderingTerm.asc(t.id),
+          ])
+          ..limit(limit))
+        .watch();
+  }
+
   Future<void> _insert({
     required String id,
     required String sessionId,
