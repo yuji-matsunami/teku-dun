@@ -1,0 +1,223 @@
+import 'dart:convert';
+
+import 'package:dio/dio.dart';
+import 'package:teku_dun_api_client/teku_dun_api_client.dart';
+
+import '../data/local/app_database.dart';
+import 'walk_event_sender.dart';
+
+/// The walk endpoints of the generated client, kept thin so that tests can fake
+/// them. Like the generated client, each one completes normally for a 2xx
+/// answer and throws a [DioException] for anything else.
+abstract interface class WalkClient {
+  Future<void> putSession({
+    required String sessionId,
+    required SessionRequest request,
+  });
+
+  Future<void> putLocation({
+    required String sessionId,
+    required String eventId,
+    required LocationRequest request,
+  });
+
+  Future<void> putSteps({
+    required String sessionId,
+    required String eventId,
+    required StepsRequest request,
+  });
+}
+
+class GeneratedWalkClient implements WalkClient {
+  const GeneratedWalkClient(this._api);
+
+  final WalkApi _api;
+
+  @override
+  Future<void> putSession({
+    required String sessionId,
+    required SessionRequest request,
+  }) {
+    return _api.putSession(sessionId: sessionId, sessionRequest: request);
+  }
+
+  @override
+  Future<void> putLocation({
+    required String sessionId,
+    required String eventId,
+    required LocationRequest request,
+  }) {
+    return _api.putLocation(
+      sessionId: sessionId,
+      eventId: eventId,
+      locationRequest: request,
+    );
+  }
+
+  @override
+  Future<void> putSteps({
+    required String sessionId,
+    required String eventId,
+    required StepsRequest request,
+  }) {
+    return _api.putSteps(
+      sessionId: sessionId,
+      eventId: eventId,
+      stepsRequest: request,
+    );
+  }
+}
+
+/// Sends queued events to the walk API through a [WalkClient] and sorts how
+/// each send went into a [SendResult].
+///
+/// The request is built from the event's payload, which is the JSON that
+/// `EventQueueRepository` stores, and for a steps event also from its revision
+/// column. How a send is sorted:
+///
+/// - 2xx: [SendAccepted].
+/// - 404: [SendSessionMissing].
+/// - Any other 4xx except 429, such as 400 and 409: [SendRejected]. The API
+///   refuses this very request, so sending it again gets the same answer.
+/// - A payload that cannot be turned into a request: [SendRejected], without
+///   calling the API.
+/// - Anything else that is not a success: [SendRetryable]. That is 429 and 5xx
+///   (503 included), a redirect that nobody followed, and a failure with no
+///   answer at all, such as a connection error, a timeout or a cancelled
+///   request.
+class ApiWalkEventSender implements WalkEventSender {
+  const ApiWalkEventSender(this._client);
+
+  final WalkClient _client;
+
+  @override
+  Future<SendResult> send(QueuedEvent event) async {
+    final Future<void> Function() put;
+    try {
+      put = _prepare(event);
+    } on FormatException catch (error) {
+      return SendRejected('Invalid payload: ${error.message}');
+    }
+
+    try {
+      await put();
+      return const SendAccepted();
+    } on DioException catch (error) {
+      return _classify(error);
+    }
+  }
+
+  /// Builds the request of [event] and returns the call that sends it.
+  ///
+  /// Nothing is sent here, so a [FormatException] can only mean that the
+  /// payload does not make a valid request.
+  Future<void> Function() _prepare(QueuedEvent event) {
+    final payload = _decodePayload(event.payload);
+    switch (event.kind) {
+      case QueuedEventKind.session:
+        final request = SessionRequest(
+          (b) => b.startDatetime = _readDateTime(payload, 'start_datetime'),
+        );
+        return () =>
+            _client.putSession(sessionId: event.sessionId, request: request);
+      case QueuedEventKind.location:
+        final request = LocationRequest(
+          (b) => b
+            ..recordedAt = _readDateTime(payload, 'recorded_at')
+            ..latitude = _read<num>(payload, 'latitude').toDouble()
+            ..longitude = _read<num>(payload, 'longitude').toDouble()
+            ..accuracyM = _read<num>(payload, 'accuracy_m').toDouble(),
+        );
+        return () => _client.putLocation(
+          sessionId: event.sessionId,
+          eventId: event.id,
+          request: request,
+        );
+      case QueuedEventKind.steps:
+        final request = StepsRequest(
+          (b) => b
+            ..startDatetime = _readDateTime(payload, 'start_datetime')
+            ..endDatetime = _readDateTime(payload, 'end_datetime')
+            ..steps = _read<int>(payload, 'steps')
+            // The payload does not hold the revision; the column is the only
+            // place it is kept.
+            ..revision = event.revision,
+        );
+        return () => _client.putSteps(
+          sessionId: event.sessionId,
+          eventId: event.id,
+          request: request,
+        );
+    }
+  }
+
+  SendResult _classify(DioException error) {
+    final status = error.response?.statusCode;
+    if (status == null) {
+      // The API did not answer, so nothing is known against the event itself.
+      // That includes a bad certificate: it comes from the network in between
+      // (a captive portal, say) or from a server that is being fixed, and goes
+      // away without the event changing.
+      return SendRetryable(_describeFailure(error));
+    }
+
+    final reason = _describeAnswer(status, error.response?.data);
+    if (status == 404) return SendSessionMissing(reason);
+    // Only a 4xx says that the API refuses this request. Anything else that is
+    // not a success may pass: 5xx, or a redirect that nobody followed.
+    final refused = status >= 400 && status < 500 && status != 429;
+    return refused ? SendRejected(reason) : SendRetryable(reason);
+  }
+
+  String _describeAnswer(int status, Object? body) {
+    final message = _errorMessage(body);
+    return message == null ? 'HTTP $status' : 'HTTP $status: $message';
+  }
+
+  String _describeFailure(DioException error) {
+    final cause = error.error;
+    return cause == null ? error.type.name : '${error.type.name}: $cause';
+  }
+
+  /// The message of the [ErrorResponse] in [body], if the API sent one. The
+  /// body can be anything else, for example a page from a proxy.
+  String? _errorMessage(Object? body) {
+    if (body is! Map) return null;
+    try {
+      return standardSerializers
+          .deserializeWith(ErrorResponse.serializer, body)
+          ?.message;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+Map<String, Object?> _decodePayload(String payload) {
+  final decoded = jsonDecode(payload);
+  if (decoded is! Map<String, Object?>) {
+    throw const FormatException('Not a JSON object');
+  }
+  return decoded;
+}
+
+/// Reads [key] of [json] as a [T].
+T _read<T extends Object>(Map<String, Object?> json, String key) {
+  final value = json[key];
+  if (value is! T) {
+    throw FormatException('"$key" is missing or not a $T');
+  }
+  return value;
+}
+
+/// Reads [key] of [json] as a date-time that carries a UTC offset.
+DateTime _readDateTime(Map<String, Object?> json, String key) {
+  final dateTime = DateTime.tryParse(_read<String>(json, key));
+  // Dart reads a date-time without an offset as local time, which the
+  // generated client refuses to serialize. It would show up as an unknown
+  // error and be retried for ever.
+  if (dateTime == null || !dateTime.isUtc) {
+    throw FormatException('"$key" is not a date-time with a UTC offset');
+  }
+  return dateTime;
+}
