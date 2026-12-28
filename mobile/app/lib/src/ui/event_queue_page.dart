@@ -19,12 +19,16 @@ class EventQueuePage extends ConsumerStatefulWidget {
   ConsumerState<EventQueuePage> createState() => _EventQueuePageState();
 }
 
+/// What an action left on the screen: a message, and whether it reports an
+/// error.
+typedef _Result = ({String text, bool isError});
+
 class _EventQueuePageState extends ConsumerState<EventQueuePage> {
   /// Whether an action is under way. The buttons are off until it is done.
   var _busy = false;
 
   /// What the latest action did, or why it failed.
-  ({String text, bool isError})? _result;
+  _Result? _result;
 
   Future<void> _enqueueWalk() {
     return _run(() async {
@@ -55,7 +59,7 @@ class _EventQueuePageState extends ConsumerState<EventQueuePage> {
   /// failed.
   Future<void> _run(Future<String> Function() action) async {
     setState(() => _busy = true);
-    ({String text, bool isError}) result;
+    _Result result;
     try {
       result = (text: await action(), isError: false);
     } catch (error) {
