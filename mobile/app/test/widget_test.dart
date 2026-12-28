@@ -8,7 +8,8 @@ import 'package:teku_dun/src/app.dart';
 import 'package:teku_dun/src/gateway/health_gateway.dart';
 import 'package:teku_dun/src/providers/app_providers.dart';
 import 'package:teku_dun/src/sync/event_resend_scheduler.dart';
-import 'package:teku_dun/src/sync/event_resend_service.dart';
+
+import 'support/fake_event_resend_scheduler.dart';
 
 class _FakeHealthGateway implements HealthGateway {
   _FakeHealthGateway(this._responses);
@@ -24,30 +25,12 @@ class _FakeHealthGateway implements HealthGateway {
   }
 }
 
-/// A scheduler that only counts how often it is started, so that the app does
-/// not open the event queue or use the connectivity plugin.
-class _FakeScheduler implements EventResendScheduler {
-  var startCount = 0;
-
-  @override
-  Future<void> start() async => startCount++;
-
-  @override
-  void handleLifecycle(AppLifecycleState state) {}
-
-  @override
-  Future<ResendReport> resendNow() async => const ResendReport();
-
-  @override
-  Future<void> dispose() async {}
-}
-
 Widget _testApp(HealthGateway gateway, {EventResendScheduler? scheduler}) {
   return ProviderScope(
     overrides: [
       healthGatewayProvider.overrideWithValue(gateway),
       eventResendSchedulerProvider.overrideWithValue(
-        scheduler ?? _FakeScheduler(),
+        scheduler ?? FakeEventResendScheduler(),
       ),
     ],
     child: const TekuDunApp(),
@@ -97,7 +80,7 @@ void main() {
   });
 
   testWidgets('アプリを表示すると、未送信イベントの再送スケジューラーを開始する', (tester) async {
-    final scheduler = _FakeScheduler();
+    final scheduler = FakeEventResendScheduler();
     final gateway = _FakeHealthGateway([
       () => Future<HealthCheck>.value(const HealthCheck.healthy()),
     ]);
