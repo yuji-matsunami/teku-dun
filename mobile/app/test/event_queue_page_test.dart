@@ -219,6 +219,41 @@ void main() {
       );
     });
 
+    testWidgets('取得・追加・送信を試みた時刻を、端末の時刻で表示する', (tester) async {
+      String clockTime(DateTime time) {
+        final local = time.toLocal();
+        String two(int n) => n.toString().padLeft(2, '0');
+        return '${two(local.hour)}:${two(local.minute)}:${two(local.second)}';
+      }
+
+      final capturedAt = now.subtract(const Duration(minutes: 2, seconds: 5));
+      clock = now.add(const Duration(seconds: 3));
+      final session = await repository.enqueueSession(capturedAt);
+      final waiting = await repository.enqueueSession(capturedAt);
+      clock = now.add(const Duration(seconds: 42));
+      final sending = (await repository.markSending(session))!;
+      await repository.markRetryable(session, sending.revision, 'timeout');
+      await showPage(tester);
+
+      final captured = clockTime(capturedAt);
+      final queued = clockTime(now.add(const Duration(seconds: 3)));
+      final attempted = clockTime(now.add(const Duration(seconds: 42)));
+      expect(
+        find.descendant(
+          of: find.byKey(ValueKey('queue-row-$session')),
+          matching: find.text('取得 $captured  追加 $queued  試行 $attempted'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(ValueKey('queue-row-$waiting')),
+          matching: find.text('取得 $captured  追加 $queued'),
+        ),
+        findsOneWidget,
+      );
+    });
+
     testWidgets('失敗のない行には、失敗の欄を出さない', (tester) async {
       await repository.enqueueSession(now);
       await showPage(tester);

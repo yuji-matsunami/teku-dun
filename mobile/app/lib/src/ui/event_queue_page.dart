@@ -174,6 +174,23 @@ String _kindLabel(QueuedEventKind kind) {
   };
 }
 
+/// When [event] was captured and queued, and when a send was last tried, in
+/// the device's local time. The list is ordered by the latter two.
+String _eventTimes(QueuedEvent event) {
+  final attempted = event.lastAttemptedAt;
+  return [
+    '取得 ${_clockTime(event.capturedAt)}',
+    '追加 ${_clockTime(event.createdAt)}',
+    if (attempted != null) '試行 ${_clockTime(attempted)}',
+  ].join('  ');
+}
+
+String _clockTime(DateTime time) {
+  final local = time.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${two(local.hour)}:${two(local.minute)}:${two(local.second)}';
+}
+
 class _Section extends StatelessWidget {
   const _Section({required this.title, required this.child});
 
@@ -282,6 +299,10 @@ class _EventRow extends StatelessWidget {
                 // The first group of the id is enough to tell rows apart and to
                 // find them in the server's tables.
                 Text('${_kindLabel(event.kind)}  ${event.id.split('-').first}'),
+                Text(
+                  _eventTimes(event),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
                 if (failures > 0)
                   Text(
                     '失敗 $failures 回${error == null ? '' : ': $error'}',
