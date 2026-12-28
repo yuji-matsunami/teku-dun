@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:teku_dun/src/app.dart';
 import 'package:teku_dun/src/gateway/health_gateway.dart';
 import 'package:teku_dun/src/providers/app_providers.dart';
+import 'package:teku_dun/src/sync/event_resend_scheduler.dart';
+import 'package:teku_dun/src/sync/event_resend_service.dart';
 
 class _FakeHealthGateway implements HealthGateway {
   _FakeHealthGateway(this._responses);
@@ -22,9 +24,32 @@ class _FakeHealthGateway implements HealthGateway {
   }
 }
 
-Widget _testApp(HealthGateway gateway) {
+/// A scheduler that only counts how often it is started, so that the app does
+/// not open the event queue or use the connectivity plugin.
+class _FakeScheduler implements EventResendScheduler {
+  var startCount = 0;
+
+  @override
+  Future<void> start() async => startCount++;
+
+  @override
+  void handleLifecycle(AppLifecycleState state) {}
+
+  @override
+  Future<ResendReport> resendNow() async => const ResendReport();
+
+  @override
+  Future<void> dispose() async {}
+}
+
+Widget _testApp(HealthGateway gateway, {EventResendScheduler? scheduler}) {
   return ProviderScope(
-    overrides: [healthGatewayProvider.overrideWithValue(gateway)],
+    overrides: [
+      healthGatewayProvider.overrideWithValue(gateway),
+      eventResendSchedulerProvider.overrideWithValue(
+        scheduler ?? _FakeScheduler(),
+      ),
+    ],
     child: const TekuDunApp(),
   );
 }
@@ -69,5 +94,17 @@ void main() {
 
     expect(gateway.calls, 2);
     expect(find.text('API is healthy'), findsOneWidget);
+  });
+
+  testWidgets('アプリを表示すると、未送信イベントの再送スケジューラーを開始する', (tester) async {
+    final scheduler = _FakeScheduler();
+    final gateway = _FakeHealthGateway([
+      () => Future<HealthCheck>.value(const HealthCheck.healthy()),
+    ]);
+
+    await tester.pumpWidget(_testApp(gateway, scheduler: scheduler));
+    await tester.pumpAndSettle();
+
+    expect(scheduler.startCount, 1);
   });
 }

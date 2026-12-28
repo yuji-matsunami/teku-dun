@@ -1,0 +1,131 @@
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:teku_dun/src/providers/app_providers.dart';
+import 'package:teku_dun/src/sync/event_resend_scheduler.dart';
+import 'package:teku_dun/src/sync/event_resend_service.dart';
+import 'package:teku_dun/src/ui/event_resend_host.dart';
+
+/// A scheduler that records what it is told.
+class _FakeScheduler implements EventResendScheduler {
+  var startCount = 0;
+
+  /// The states passed to [handleLifecycle], in order.
+  final states = <AppLifecycleState>[];
+
+  /// What [start] does.
+  Future<void> Function() onStart = () async {};
+
+  @override
+  Future<void> start() {
+    startCount++;
+    return onStart();
+  }
+
+  @override
+  void handleLifecycle(AppLifecycleState state) => states.add(state);
+
+  @override
+  Future<ResendReport> resendNow() async => const ResendReport();
+
+  @override
+  Future<void> dispose() async {}
+}
+
+const _childKey = ValueKey('child');
+
+Widget _host(_FakeScheduler scheduler) {
+  return ProviderScope(
+    overrides: [eventResendSchedulerProvider.overrideWithValue(scheduler)],
+    child: const EventResendHost(child: SizedBox(key: _childKey)),
+  );
+}
+
+void main() {
+  /// Moves the app through [states], the way the engine reports a change.
+  void moveTo(WidgetTester tester, List<AppLifecycleState> states) {
+    for (final state in states) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+  }
+
+  testWidgets('表示されるときにスケジューラーを開始し、childをそのまま表示する', (tester) async {
+    final scheduler = _FakeScheduler();
+
+    await tester.pumpWidget(_host(scheduler));
+
+    expect(scheduler.startCount, 1);
+    expect(find.byKey(_childKey), findsOneWidget);
+  });
+
+  testWidgets('作り直されても、スケジューラーを開始し直さない', (tester) async {
+    final scheduler = _FakeScheduler();
+    await tester.pumpWidget(_host(scheduler));
+
+    await tester.pumpWidget(_host(scheduler));
+    await tester.pump();
+
+    expect(scheduler.startCount, 1);
+  });
+
+  testWidgets('アプリの状態の変化を、起きた順にスケジューラーへ渡す', (tester) async {
+    final scheduler = _FakeScheduler();
+    await tester.pumpWidget(_host(scheduler));
+
+    moveTo(tester, [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]);
+
+    expect(scheduler.states, [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]);
+  });
+
+  testWidgets('ツリーから外れた後は、アプリの状態の変化を渡さない', (tester) async {
+    final scheduler = _FakeScheduler();
+    await tester.pumpWidget(_host(scheduler));
+    await tester.pumpWidget(const SizedBox());
+
+    moveTo(tester, [AppLifecycleState.inactive, AppLifecycleState.hidden]);
+
+    expect(scheduler.states, isEmpty);
+  });
+
+  testWidgets('スケジューラーの開始に失敗したら、エラーを報告して、childは表示し続ける', (tester) async {
+    final scheduler = _FakeScheduler()
+      ..onStart = () async => throw StateError('database is locked');
+
+    await tester.pumpWidget(_host(scheduler));
+    await tester.pump();
+
+    expect(tester.takeException(), isA<StateError>());
+    expect(find.byKey(_childKey), findsOneWidget);
+  });
+
+  testWidgets('スケジューラーを用意できなければ、エラーを報告して、childは表示し続ける', (tester) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          eventResendSchedulerProvider.overrideWith(
+            (ref) => throw StateError('no API base URL'),
+          ),
+        ],
+        child: const EventResendHost(child: SizedBox(key: _childKey)),
+      ),
+    );
+
+    expect(tester.takeException().toString(), contains('no API base URL'));
+    expect(find.byKey(_childKey), findsOneWidget);
+  });
+}
