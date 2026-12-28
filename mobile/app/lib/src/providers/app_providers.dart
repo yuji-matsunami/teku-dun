@@ -42,6 +42,7 @@ final queueStatusCountsProvider =
 final recentQueuedEventsProvider =
     StreamProvider.autoDispose<List<QueuedEvent>>(
       (ref) => ref.watch(eventQueueRepositoryProvider).watchRecent(),
+      // A queue that cannot be read is shown as it is, not retried invisibly.
       retry: (_, _) => null,
     );
 
