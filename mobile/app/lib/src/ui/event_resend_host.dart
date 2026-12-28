@@ -39,6 +39,8 @@ class _EventResendHostState extends ConsumerState<EventResendHost> {
       );
       await scheduler.start();
     } catch (error, stackTrace) {
+      // A scheduler that is not running has no use for lifecycle changes.
+      _disposeLifecycle();
       FlutterError.reportError(
         FlutterErrorDetails(
           exception: error,
@@ -52,9 +54,15 @@ class _EventResendHostState extends ConsumerState<EventResendHost> {
     }
   }
 
+  /// Disposing twice is an error, and the start can fail after [dispose].
+  void _disposeLifecycle() {
+    _lifecycle?.dispose();
+    _lifecycle = null;
+  }
+
   @override
   void dispose() {
-    _lifecycle?.dispose();
+    _disposeLifecycle();
     super.dispose();
   }
 

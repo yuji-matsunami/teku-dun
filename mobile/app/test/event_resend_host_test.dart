@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -111,6 +113,32 @@ void main() {
 
     expect(tester.takeException(), isA<StateError>());
     expect(find.byKey(_childKey), findsOneWidget);
+  });
+
+  testWidgets('スケジューラーの開始に失敗したら、アプリの状態の変化を渡さなくなる', (tester) async {
+    final scheduler = _FakeScheduler()
+      ..onStart = () async => throw StateError('database is locked');
+    await tester.pumpWidget(_host(scheduler));
+    await tester.pump();
+    tester.takeException();
+
+    moveTo(tester, [AppLifecycleState.inactive, AppLifecycleState.hidden]);
+
+    expect(scheduler.states, isEmpty);
+  });
+
+  testWidgets('ツリーから外れた後にスケジューラーの開始が失敗しても、エラーを報告するだけで済む', (tester) async {
+    final starting = Completer<void>();
+    final scheduler = _FakeScheduler()..onStart = () => starting.future;
+    await tester.pumpWidget(_host(scheduler));
+    await tester.pumpWidget(const SizedBox());
+
+    starting.completeError(StateError('database is locked'));
+    await tester.pump();
+
+    // Only the failure of the start itself is reported, not a second error from
+    // disposing the lifecycle listener again.
+    expect(tester.takeException(), isA<StateError>());
   });
 
   testWidgets('スケジューラーを用意できなければ、エラーを報告して、childは表示し続ける', (tester) async {
