@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../providers/app_providers.dart';
+import 'event_queue_page.dart';
 
 class HealthPage extends ConsumerWidget {
   const HealthPage({super.key});
@@ -11,7 +12,19 @@ class HealthPage extends ConsumerWidget {
     final healthState = ref.watch(healthCheckProvider);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Teku Dun')),
+      appBar: AppBar(
+        title: const Text('Teku Dun'),
+        actions: [
+          IconButton(
+            key: const ValueKey('open-event-queue-button'),
+            tooltip: 'イベントキュー',
+            icon: const Icon(Icons.list_alt),
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const EventQueuePage()),
+            ),
+          ),
+        ],
+      ),
       body: Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
