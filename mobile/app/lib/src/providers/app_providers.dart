@@ -6,6 +6,7 @@ import 'package:teku_dun_api_client/teku_dun_api_client.dart';
 import '../config/app_config.dart';
 import '../data/local/app_database.dart';
 import '../data/local/event_queue_repository.dart';
+import '../debug/synthetic_walk_generator.dart';
 import '../gateway/health_gateway.dart';
 import '../sync/api_walk_event_sender.dart';
 import '../sync/event_resend_scheduler.dart';
@@ -26,6 +27,24 @@ final appDatabaseProvider = Provider<AppDatabase>((ref) {
 final eventQueueRepositoryProvider = Provider<EventQueueRepository>((ref) {
   return EventQueueRepository(ref.watch(appDatabaseProvider));
 });
+
+final syntheticWalkGeneratorProvider = Provider<SyntheticWalkGenerator>((ref) {
+  return SyntheticWalkGenerator(ref.watch(eventQueueRepositoryProvider));
+});
+
+final queueStatusCountsProvider =
+    StreamProvider.autoDispose<Map<QueuedEventStatus, int>>(
+      (ref) => ref.watch(eventQueueRepositoryProvider).watchStatusCounts(),
+      // A queue that cannot be read is shown as it is, not retried invisibly.
+      retry: (_, _) => null,
+    );
+
+final recentQueuedEventsProvider =
+    StreamProvider.autoDispose<List<QueuedEvent>>(
+      (ref) => ref.watch(eventQueueRepositoryProvider).watchRecent(),
+      // A queue that cannot be read is shown as it is, not retried invisibly.
+      retry: (_, _) => null,
+    );
 
 final apiClientProvider = Provider<TekuDunApiClient>((ref) {
   final config = ref.watch(appConfigProvider);

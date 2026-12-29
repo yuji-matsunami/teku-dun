@@ -18,3 +18,4 @@
 | タイトル | ディスクリプション |
 | --- | --- |
 | [M0-I1 Android バックグラウンド位置・Health Connect 収集](verification/m0-i1-android-sensing.md) | 画面ロック中の位置情報取得と歩数取得が成立するかの検証手順、`flutter_background_geolocation` と `tracelet` の比較結果をまとめています。 |
+| [M0-I2 Drift によるイベント保存と再送キュー](verification/m0-i2-event-queue.md) | 機内モードで集めたイベントが再起動後も残り、通信の復帰後に再送されて PostGIS に保存されるかの検証手順と、結果の記録欄（未実施）をまとめています。 |

@@ -374,6 +374,29 @@ class EventQueueRepository {
     });
   }
 
+  /// Emits the [limit] rows that were queued or attempted most recently,
+  /// newest first, again whenever a row changes.
+  ///
+  /// A row counts from its latest send attempt, whether it failed or not, or
+  /// from when it was queued if it has not been attempted. So a row that has
+  /// just failed or been sent comes first even if it was queued long ago, and
+  /// newer rows do not push a failure off the list.
+  ///
+  /// Rows with the same time are ordered by [QueuedEvent.capturedAt], latest
+  /// first, and then by id, so that the order does not change between
+  /// emissions.
+  Stream<List<QueuedEvent>> watchRecent({int limit = 20}) {
+    return (_database.select(_events)
+          ..orderBy([
+            (t) =>
+                OrderingTerm.desc(coalesce([t.lastAttemptedAt, t.createdAt])),
+            (t) => OrderingTerm.desc(t.capturedAt),
+            (t) => OrderingTerm.asc(t.id),
+          ])
+          ..limit(limit))
+        .watch();
+  }
+
   Future<void> _insert({
     required String id,
     required String sessionId,

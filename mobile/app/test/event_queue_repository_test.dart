@@ -1027,6 +1027,111 @@ void main() {
     });
   });
 
+  group('watchRecent', () {
+    test('新しくキューに入れた行から順に、limit件まで流す', () async {
+      final rows = StreamIterator(repository.watchRecent(limit: 2));
+      addTearDown(rows.cancel);
+      Future<List<String>> nextIds() async {
+        expect(await rows.moveNext(), isTrue);
+        return [for (final row in rows.current) row.id];
+      }
+
+      expect(await nextIds(), isEmpty);
+
+      final session = await enqueueSession();
+      expect(await nextIds(), [session]);
+
+      now = now.add(const Duration(seconds: 1));
+      final first = await enqueueLocation(session, second: 30);
+      expect(await nextIds(), [first, session]);
+
+      // Queued last, so it comes first, though it was captured before [first].
+      now = now.add(const Duration(seconds: 1));
+      final second = await enqueueLocation(session, second: 10);
+      expect(await nextIds(), [second, first]);
+    });
+
+    test('送信を試みた行は、キューに入れたのが古くても、試みた時刻で先頭に来る', () async {
+      final rows = StreamIterator(repository.watchRecent());
+      addTearDown(rows.cancel);
+      Future<List<String>> nextIds() async {
+        expect(await rows.moveNext(), isTrue);
+        return [for (final row in rows.current) row.id];
+      }
+
+      expect(await nextIds(), isEmpty);
+      final session = await enqueueSession();
+      expect(await nextIds(), [session]);
+      now = now.add(const Duration(seconds: 1));
+      final first = await enqueueLocation(session, second: 5);
+      expect(await nextIds(), [first, session]);
+      now = now.add(const Duration(seconds: 1));
+      final second = await enqueueLocation(session, second: 6);
+      expect(await nextIds(), [second, first, session]);
+
+      // The oldest row fails: it was just attempted, so it comes first.
+      now = now.add(const Duration(seconds: 1));
+      final sending = await claim(session);
+      expect(await nextIds(), [second, first, session]);
+      await repository.markRetryable(session, sending.revision, 'HTTP 503');
+      expect(await nextIds(), [session, second, first]);
+
+      // A row that is sent counts from when it was sent, too.
+      now = now.add(const Duration(seconds: 1));
+      await accept(first);
+      expect(await nextIds(), [first, session, second]);
+    });
+
+    test('limitを省くと20件まで流す', () async {
+      final session = await enqueueSession();
+      for (var i = 0; i < 24; i++) {
+        now = now.add(const Duration(seconds: 1));
+        await enqueueLocation(session, second: i);
+      }
+
+      expect(await repository.watchRecent().first, hasLength(20));
+    });
+
+    test('同じ時刻にキューに入れた行は、取得時刻が新しい順、それも同じならid順に流す', () async {
+      final session = await enqueueSession();
+      final sameTimeA = await enqueueLocation(session, second: 5);
+      final sameTimeB = await enqueueLocation(session, second: 5);
+      final later = await enqueueLocation(session, second: 20);
+
+      final rows = await repository.watchRecent().first;
+
+      expect(
+        [for (final row in rows) row.id],
+        [later, sameTimeA, sameTimeB, session],
+      );
+    });
+
+    test('行の状態や失敗の理由が変わると、その行を流し直す', () async {
+      final session = await enqueueSession();
+      final rows = StreamIterator(repository.watchRecent());
+      addTearDown(rows.cancel);
+      Future<QueuedEvent> nextRow() async {
+        expect(await rows.moveNext(), isTrue);
+        return rows.current.single;
+      }
+
+      expect((await nextRow()).status, QueuedEventStatus.pending);
+
+      final sending = await claim(session);
+      expect((await nextRow()).status, QueuedEventStatus.sending);
+
+      await repository.markRetryable(
+        session,
+        sending.revision,
+        'connectionError',
+      );
+      final retried = await nextRow();
+      expect(retried.status, QueuedEventStatus.pending);
+      expect(retried.attemptCount, 1);
+      expect(retried.lastError, 'connectionError');
+    });
+  });
+
   group('永続化', () {
     late Directory directory;
     late File file;
