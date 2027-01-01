@@ -11,6 +11,7 @@ import 'package:teku_dun_api_client/teku_dun_api_client.dart';
 import 'package:teku_dun/src/data/local/app_database.dart';
 import 'package:teku_dun/src/data/local/event_queue_repository.dart';
 import 'package:teku_dun/src/sync/api_walk_event_sender.dart';
+import 'package:teku_dun/src/sync/event_resend_service.dart';
 import 'package:teku_dun/src/sync/walk_event_sender.dart';
 
 String _uuid(int n) {
@@ -554,13 +555,13 @@ void main() {
       );
     });
 
-    test('404・408・429のほかの4xxは、rejectedにする', () async {
-      for (final status in [401, 403, 405, 410, 413, 415, 422, 451, 499]) {
+    test('APIが返さない4xxは、プロキシなど途中の原因とみなして、一時失敗として扱う', () async {
+      for (final status in [401, 403, 405, 407, 410, 413, 415, 422, 451, 499]) {
         client.failure = _badResponse(status);
 
         final result = await sender.send(validSession());
 
-        expect(result, _rejected('HTTP $status'), reason: '$status');
+        expect(result, _retryable('HTTP $status'), reason: '$status');
       }
     });
 
@@ -869,6 +870,38 @@ void main() {
 
       expect(result, isA<SendRetryable>());
       expect((result as SendRetryable).reason, startsWith('unknown: '));
+    });
+
+    test('プロキシなどが403を返している間は、どのセッションもrejectedにせず、復旧後にすべて送る', () async {
+      final service = EventResendService(repository, realSender);
+      for (var i = 0; i < 3; i++) {
+        await enqueueLocation(await enqueueSession());
+      }
+      Future<Map<QueuedEventStatus, int>> counts() async {
+        final rows = await database.select(database.queuedEvents).get();
+        return {
+          for (final status in QueuedEventStatus.values)
+            status: rows.where((r) => r.status == status).length,
+        };
+      }
+
+      adapter.answer = (_) => ResponseBody.fromString('Forbidden', 403);
+      final blocked = await service.resendPending();
+
+      expect(blocked.interrupted, isTrue);
+      expect(adapter.requests, hasLength(1));
+      expect(await counts(), {
+        QueuedEventStatus.pending: 6,
+        QueuedEventStatus.sending: 0,
+        QueuedEventStatus.sent: 0,
+        QueuedEventStatus.rejected: 0,
+      });
+
+      adapter.answer = (_) => ResponseBody.fromString('', 204);
+      final recovered = await service.resendPending();
+
+      expect(recovered, const ResendReport(sent: 6));
+      expect((await counts())[QueuedEventStatus.sent], 6);
     });
   });
 }

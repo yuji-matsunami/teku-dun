@@ -17,8 +17,9 @@ final class SendAccepted extends SendResult {
 /// worth sending again.
 ///
 /// For example: a connection error, a timeout, a cancelled request, a
-/// certificate error, 408, 429, a 5xx answer (503 included) or a redirect that
-/// nobody followed. `ApiWalkEventSender` has the full classification.
+/// certificate error, a 5xx answer (503 included), a redirect that nobody
+/// followed, or a 4xx other than 400, 404 and 409, such as 401, 403, 407, 408
+/// or 429. `ApiWalkEventSender` has the full classification.
 final class SendRetryable extends SendResult {
   const SendRetryable(this.reason);
 
@@ -29,8 +30,8 @@ final class SendRetryable extends SendResult {
 /// The server refused the event in a way that sending it again cannot fix, or
 /// the event cannot be made into a request at all.
 ///
-/// For example: 400, 409 or any other 4xx except 404, 408 and 429, or a payload
-/// that cannot be decoded. `ApiWalkEventSender` has the full classification.
+/// For example: 400, 409, or a payload that cannot be decoded.
+/// `ApiWalkEventSender` has the full classification.
 final class SendRejected extends SendResult {
   const SendRejected(this.reason);
 

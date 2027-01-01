@@ -77,14 +77,16 @@ class GeneratedWalkClient implements WalkClient {
 ///
 /// - 2xx: [SendAccepted].
 /// - 404: [SendSessionMissing].
-/// - Any other 4xx except 408 and 429, such as 400 and 409: [SendRejected]. The
-///   API refuses this very request, so sending it again gets the same answer.
+/// - 400 and 409: [SendRejected]. The API answers these when something is
+///   wrong with this very request, so sending it again gets the same answer.
 /// - A payload that cannot be turned into a request: [SendRejected], without
 ///   calling the API.
-/// - Anything else that is not a success: [SendRetryable]. That is 408, 429 and
-///   5xx (503 included), a redirect that nobody followed, and a failure with no
-///   answer at all, such as a connection error, a timeout or a cancelled
-///   request.
+/// - Anything else that is not a success: [SendRetryable]. That is every other
+///   4xx, 5xx (503 included), a redirect that nobody followed, and a failure
+///   with no answer at all, such as a connection error, a timeout or a
+///   cancelled request. The API has no other 4xx, so one such as 401, 403 or
+///   407 comes from something in between (a proxy, a gateway) or from a wrong
+///   base URL, and says nothing about the event.
 class ApiWalkEventSender implements WalkEventSender {
   const ApiWalkEventSender(this._client);
 
@@ -163,13 +165,15 @@ class ApiWalkEventSender implements WalkEventSender {
 
     final reason = _describeAnswer(status, error.response?.data);
     if (status == 404) return SendSessionMissing(reason);
-    // Only a 4xx says that the API refuses this request, and 408 and 429 ask
-    // the client to come back later. Anything else that is not a success may
-    // pass too: 5xx, or a redirect that nobody followed.
-    final refused =
-        status >= 400 && status < 500 && status != 408 && status != 429;
-    return refused ? SendRejected(reason) : SendRetryable(reason);
+    return _refusesRequest.contains(status)
+        ? SendRejected(reason)
+        : SendRetryable(reason);
   }
+
+  /// The answers with which the API refuses the request itself. Any other
+  /// failure may pass next time, even a 4xx such as 413 or 422: the API does
+  /// not send one, so whatever did is not about the event.
+  static const _refusesRequest = {400, 409};
 
   String _describeAnswer(int status, Object? body) {
     final message = _errorMessage(body);
