@@ -87,8 +87,12 @@ class GeneratedWalkClient implements WalkClient {
 /// - Any other 2xx: [SendRetryable]. Something other than the API answered,
 ///   such as the login page of a public Wi-Fi, so the event has not arrived.
 /// - 404: [SendSessionMissing].
-/// - 400 and 409: [SendRejected]. The API answers these when something is
-///   wrong with this very request, so sending it again gets the same answer.
+/// - 400 with the code `future_time`: [SendDeferred]. A time in the event is
+///   too far ahead of the server's clock, which passes once the server's clock
+///   catches up.
+/// - Any other 400, and 409: [SendRejected]. The API answers these when
+///   something is wrong with this very request, so sending it again gets the
+///   same answer.
 /// - A payload that cannot be turned into a request: [SendRejected], without
 ///   calling the API.
 /// - Anything else that is not a success: [SendRetryable]. That is every other
@@ -178,8 +182,14 @@ class ApiWalkEventSender implements WalkEventSender {
       return SendRetryable(_describeFailure(error));
     }
 
-    final reason = _describeAnswer(status, error.response?.data);
+    final body = _errorResponse(error.response?.data);
+    final reason = body == null
+        ? 'HTTP $status'
+        : 'HTTP $status: ${body.message}';
     if (status == 404) return SendSessionMissing(reason);
+    if (status == 400 && body?.code == _futureTimeCode) {
+      return SendDeferred(reason);
+    }
     return _refusesRequest.contains(status)
         ? SendRejected(reason)
         : SendRetryable(reason);
@@ -190,24 +200,23 @@ class ApiWalkEventSender implements WalkEventSender {
   /// not send one, so whatever did is not about the event.
   static const _refusesRequest = {400, 409};
 
-  String _describeAnswer(int status, Object? body) {
-    final message = _errorMessage(body);
-    return message == null ? 'HTTP $status' : 'HTTP $status: $message';
-  }
+  /// The code with which the API refuses a time too far ahead of its clock.
+  static const _futureTimeCode = 'future_time';
 
   String _describeFailure(DioException error) {
     final cause = error.error;
     return cause == null ? error.type.name : '${error.type.name}: $cause';
   }
 
-  /// The message of the [ErrorResponse] in [body], if the API sent one. The
-  /// body can be anything else, for example a page from a proxy.
-  String? _errorMessage(Object? body) {
+  /// The [ErrorResponse] in [body], if the API sent one. The body can be
+  /// anything else, for example a page from a proxy.
+  ErrorResponse? _errorResponse(Object? body) {
     if (body is! Map) return null;
     try {
-      return standardSerializers
-          .deserializeWith(ErrorResponse.serializer, body)
-          ?.message;
+      return standardSerializers.deserializeWith(
+        ErrorResponse.serializer,
+        body,
+      );
     } catch (_) {
       return null;
     }

@@ -340,6 +340,42 @@ void main() {
       expect(report, const ResendReport(sent: 4));
     });
 
+    test('セッション行が後回しなら、その子は送らず、打ち切らずに次のセッションへ進む', () async {
+      final ahead = await enqueueSession();
+      final heldBack = await enqueueLocation(ahead);
+      final next = await enqueueSession(laterStart);
+      final nextLocation = await enqueueLocation(next);
+      sender.results[ahead] = const SendDeferred('HTTP 400: ahead');
+
+      final report = await service.resendPending();
+
+      expect(sentIds(), [ahead, next, nextLocation]);
+      expect(report, const ResendReport(sent: 2, retryable: 1));
+      final row = await _row(database, ahead);
+      expect(row.status, QueuedEventStatus.pending);
+      expect(row.lastError, 'HTTP 400: ahead');
+      expect(
+        (await _row(database, heldBack)).status,
+        QueuedEventStatus.pending,
+      );
+    });
+
+    test('子が後回しなら、そのセッションの残りは次の回に回し、打ち切らずに次のセッションへ進む', () async {
+      final session = await enqueueSession();
+      final first = await enqueueLocation(session, second: 5);
+      final ahead = await enqueueLocation(session, second: 10);
+      final after = await enqueueLocation(session, second: 15);
+      final next = await enqueueSession(laterStart);
+      sender.results[ahead] = const SendDeferred('HTTP 400: ahead');
+
+      final report = await service.resendPending();
+
+      expect(sentIds(), [session, first, ahead, next]);
+      expect(report, const ResendReport(sent: 3, retryable: 1));
+      expect((await _row(database, ahead)).status, QueuedEventStatus.pending);
+      expect((await _row(database, after)).status, QueuedEventStatus.pending);
+    });
+
     test('セッション行が404なら、pendingのまま失敗として残し、子は送らず次のセッションへ進む', () async {
       final missing = await enqueueSession();
       final heldBack = await enqueueLocation(missing);

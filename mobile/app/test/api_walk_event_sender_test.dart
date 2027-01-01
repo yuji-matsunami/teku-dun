@@ -162,6 +162,10 @@ Matcher _rejected(Object? reason) {
   return isA<SendRejected>().having((r) => r.reason, 'reason', reason);
 }
 
+Matcher _deferred(Object? reason) {
+  return isA<SendDeferred>().having((r) => r.reason, 'reason', reason);
+}
+
 Matcher _sessionMissing(Object? reason) {
   return isA<SendSessionMissing>().having((r) => r.reason, 'reason', reason);
 }
@@ -573,6 +577,23 @@ void main() {
       );
     });
 
+    test('コードがfuture_timeの400は、端末の時計が進んでいるものとして、後で送り直す', () async {
+      client.failure = _badResponse(
+        400,
+        body: {
+          'code': 'future_time',
+          'message': 'Event time is ahead of the server clock.',
+        },
+      );
+
+      final result = await sender.send(validSession());
+
+      expect(
+        result,
+        _deferred('HTTP 400: Event time is ahead of the server clock.'),
+      );
+    });
+
     test('APIが返さない4xxは、プロキシなど途中の原因とみなして、一時失敗として扱う', () async {
       for (final status in [401, 403, 405, 407, 410, 413, 415, 422, 451, 499]) {
         client.failure = _badResponse(status);
@@ -949,6 +970,45 @@ void main() {
 
       expect(recovered, const ResendReport(sent: 6));
       expect(await statuses(), everyElement(QueuedEventStatus.sent));
+    });
+
+    test('端末の時計が進んでいたセッションは後に回し、ほかのセッションを送り、時計が追い付いたら送る', () async {
+      final service = EventResendService(repository, realSender);
+      final ahead = await enqueueSession();
+      final aheadLocation = await enqueueLocation(ahead);
+      final other = await repository.enqueueSession(
+        sessionStart.add(const Duration(hours: 1)),
+      );
+      var serverBehind = true;
+      adapter.answer = (options) {
+        if (serverBehind && options.path.contains(ahead)) {
+          return _jsonAnswer(400, {
+            'code': 'future_time',
+            'message': 'Event time is ahead of the server clock.',
+          });
+        }
+        return ResponseBody.fromString('', 204);
+      };
+
+      Future<QueuedEventStatus> statusOf(String id) async {
+        final row = await (database.select(
+          database.queuedEvents,
+        )..where((t) => t.id.equals(id))).getSingle();
+        return row.status;
+      }
+
+      final first = await service.resendPending();
+
+      // The session that is ahead does not stop the pass or the other one.
+      expect(first.interrupted, isFalse);
+      expect(await statusOf(other), QueuedEventStatus.sent);
+      expect(await statusOf(ahead), QueuedEventStatus.pending);
+      expect(await statusOf(aheadLocation), QueuedEventStatus.pending);
+
+      serverBehind = false;
+      final second = await service.resendPending();
+
+      expect(second, const ResendReport(sent: 2));
     });
   });
 }

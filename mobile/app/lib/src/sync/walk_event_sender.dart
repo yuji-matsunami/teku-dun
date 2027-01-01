@@ -40,6 +40,19 @@ final class SendRejected extends SendResult {
   final String reason;
 }
 
+/// The server will take the event later but not yet: a time in it is too far
+/// ahead of the server's clock, because the device's clock is fast.
+///
+/// Sending it again once that time is no longer that far ahead succeeds, so
+/// the event is kept for a later pass. Only the events of the same session
+/// wait for it; other sessions are not held back.
+final class SendDeferred extends SendResult {
+  const SendDeferred(this.reason);
+
+  /// What the server said, kept on the row for display and debugging.
+  final String reason;
+}
+
 /// The server has no such session (404).
 ///
 /// For a location or steps event that means its session has to be sent

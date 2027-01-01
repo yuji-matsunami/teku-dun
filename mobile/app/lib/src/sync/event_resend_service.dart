@@ -94,6 +94,10 @@ class EventResendService {
   ///   server has lost its session, so the session is put back to pending to
   ///   be sent again first, along with the events of it that had been sent,
   ///   and the rest of that session waits for the next pass.
+  /// - [SendDeferred]: the row is marked for retry, and the rest of that
+  ///   session waits for a later pass, since its later events are no earlier.
+  ///   The pass carries on with the next session: the device's clock being
+  ///   fast for one session says nothing about the others.
   /// - [SendRetryable]: the row is marked for retry and the whole pass stops,
   ///   since a failure like this (no connection, a server that is down) most
   ///   likely hits the next send too.
@@ -142,6 +146,7 @@ class EventResendService {
       for (final event in await _queue.pendingEvents(session.id)) {
         final result = await _send(event, tally);
         if (result is SendRetryable) return tally.report(interrupted: true);
+        if (result is SendDeferred) break;
         if (result is SendSessionMissing) {
           await _queue.requeueSession(session.id);
           break;
@@ -173,7 +178,9 @@ class EventResendService {
       case SendAccepted():
         tally.sent++;
         await _queue.markSent(claimed.id, claimed.revision);
-      case SendRetryable(:final reason) || SendSessionMissing(:final reason):
+      case SendRetryable(:final reason) ||
+          SendSessionMissing(:final reason) ||
+          SendDeferred(:final reason):
         tally.retryable++;
         await _queue.markRetryable(claimed.id, claimed.revision, reason);
       case SendRejected(:final reason):
