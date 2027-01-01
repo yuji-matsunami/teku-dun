@@ -38,6 +38,7 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
           else
             echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,14 +76,12 @@ jobs:
           git -C "$dir" fetch -q --depth 1 "$PSTACK_REPO" "$PSTACK_SHA"
           git -C "$dir" checkout -q FETCH_HEAD
 
-      - uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1
+      - uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
         if: steps.token.outputs.present == 'true'
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           allow_fork_prs: "false"
-          # TODO: 調査用。原因が分かったら削除する（Step Summary は公開される）
-          display_report: "true"
           # サブエージェントをバックグラウンドで起動すると、親の応答が終わった時点で
           # セッションが終了し、レビュアーの結果を待たずに終わるため無効にする。
           settings: '{"env": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}}'
@@ -103,3 +102,18 @@ jobs:
           claude_args: >-
             --model opus
             --allowedTools "Skill,Agent,Read,Grep,Glob,Write,Edit,Bash"
+
+      # Claude が投稿せずに正常終了した場合も失敗として検知する。
+      - name: Verify review comment
+        if: steps.token.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SINCE: ${{ steps.token.outputs.started_at }}
+        run: |
+          count=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?since=$SINCE" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]")] | length')
+          if [ "$count" -eq 0 ]; then
+            echo "::error::レビューコメントが投稿されていません。"
+            exit 1
+          fi
