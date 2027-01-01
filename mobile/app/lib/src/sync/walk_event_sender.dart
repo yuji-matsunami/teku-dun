@@ -8,7 +8,7 @@ sealed class SendResult {
   const SendResult();
 }
 
-/// The server accepted the event.
+/// The server accepted the event: the API answered 204.
 final class SendAccepted extends SendResult {
   const SendAccepted();
 }
@@ -17,7 +17,8 @@ final class SendAccepted extends SendResult {
 /// worth sending again.
 ///
 /// For example: a connection error, a timeout, a cancelled request, a
-/// certificate error, a 5xx answer (503 included), a redirect that nobody
+/// certificate error, a 2xx other than 204, a 5xx answer (503 included), a
+/// redirect that nobody
 /// followed, or a 4xx other than 400, 404 and 409, such as 401, 403, 407, 408
 /// or 429. `ApiWalkEventSender` has the full classification.
 final class SendRetryable extends SendResult {

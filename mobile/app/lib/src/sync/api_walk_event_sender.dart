@@ -7,21 +7,23 @@ import '../data/local/app_database.dart';
 import 'walk_event_sender.dart';
 
 /// The walk endpoints of the generated client, kept thin so that tests can fake
-/// them. Like the generated client, each one completes normally for a 2xx
-/// answer and throws a [DioException] for anything else.
+/// them. Like the generated client, each one throws a [DioException] for an
+/// answer that is not a 2xx. For a 2xx it completes with the status, since the
+/// API answers a send only with 204, and another 2xx means that something else
+/// answered.
 abstract interface class WalkClient {
-  Future<void> putSession({
+  Future<int?> putSession({
     required String sessionId,
     required SessionRequest request,
   });
 
-  Future<void> putLocation({
+  Future<int?> putLocation({
     required String sessionId,
     required String eventId,
     required LocationRequest request,
   });
 
-  Future<void> putSteps({
+  Future<int?> putSteps({
     required String sessionId,
     required String eventId,
     required StepsRequest request,
@@ -34,37 +36,43 @@ class GeneratedWalkClient implements WalkClient {
   final WalkApi _api;
 
   @override
-  Future<void> putSession({
+  Future<int?> putSession({
     required String sessionId,
     required SessionRequest request,
-  }) {
-    return _api.putSession(sessionId: sessionId, sessionRequest: request);
+  }) async {
+    final response = await _api.putSession(
+      sessionId: sessionId,
+      sessionRequest: request,
+    );
+    return response.statusCode;
   }
 
   @override
-  Future<void> putLocation({
+  Future<int?> putLocation({
     required String sessionId,
     required String eventId,
     required LocationRequest request,
-  }) {
-    return _api.putLocation(
+  }) async {
+    final response = await _api.putLocation(
       sessionId: sessionId,
       eventId: eventId,
       locationRequest: request,
     );
+    return response.statusCode;
   }
 
   @override
-  Future<void> putSteps({
+  Future<int?> putSteps({
     required String sessionId,
     required String eventId,
     required StepsRequest request,
-  }) {
-    return _api.putSteps(
+  }) async {
+    final response = await _api.putSteps(
       sessionId: sessionId,
       eventId: eventId,
       stepsRequest: request,
     );
+    return response.statusCode;
   }
 }
 
@@ -75,7 +83,9 @@ class GeneratedWalkClient implements WalkClient {
 /// `EventQueueRepository` stores, and for a steps event also from its revision
 /// column. How a send is sorted:
 ///
-/// - 2xx: [SendAccepted].
+/// - 204, the API's answer to a send: [SendAccepted].
+/// - Any other 2xx: [SendRetryable]. Something other than the API answered,
+///   such as the login page of a public Wi-Fi, so the event has not arrived.
 /// - 404: [SendSessionMissing].
 /// - 400 and 409: [SendRejected]. The API answers these when something is
 ///   wrong with this very request, so sending it again gets the same answer.
@@ -94,26 +104,31 @@ class ApiWalkEventSender implements WalkEventSender {
 
   @override
   Future<SendResult> send(QueuedEvent event) async {
-    final Future<void> Function() put;
+    final Future<int?> Function() put;
     try {
       put = _prepare(event);
     } on FormatException catch (error) {
       return SendRejected('Invalid payload: ${error.message}');
     }
 
+    final int? status;
     try {
-      await put();
-      return const SendAccepted();
+      status = await put();
     } on DioException catch (error) {
       return _classify(error);
     }
+    // Something other than the API, such as the login page of a public Wi-Fi
+    // or a wrong base URL, can answer 200. Taking that as accepted would lose
+    // the event, so only the API's own answer counts.
+    if (status == 204) return const SendAccepted();
+    return SendRetryable('HTTP $status: not the 204 that the API answers');
   }
 
   /// Builds the request of [event] and returns the call that sends it.
   ///
   /// Nothing is sent here, so a [FormatException] can only mean that the
   /// payload does not make a valid request.
-  Future<void> Function() _prepare(QueuedEvent event) {
+  Future<int?> Function() _prepare(QueuedEvent event) {
     final payload = _decodePayload(event.payload);
     switch (event.kind) {
       case QueuedEventKind.session:

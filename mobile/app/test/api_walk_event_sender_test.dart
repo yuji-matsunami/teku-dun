@@ -35,8 +35,11 @@ class _FakeWalkClient implements WalkClient {
   /// What every call throws. Calls complete normally while this is null.
   Object? failure;
 
+  /// The status that calls complete with when they do not throw.
+  int? status = 204;
+
   @override
-  Future<void> putSession({
+  Future<int?> putSession({
     required String sessionId,
     required SessionRequest request,
   }) {
@@ -44,7 +47,7 @@ class _FakeWalkClient implements WalkClient {
   }
 
   @override
-  Future<void> putLocation({
+  Future<int?> putLocation({
     required String sessionId,
     required String eventId,
     required LocationRequest request,
@@ -53,7 +56,7 @@ class _FakeWalkClient implements WalkClient {
   }
 
   @override
-  Future<void> putSteps({
+  Future<int?> putSteps({
     required String sessionId,
     required String eventId,
     required StepsRequest request,
@@ -61,10 +64,11 @@ class _FakeWalkClient implements WalkClient {
     return _record(_Put('putSteps', sessionId, eventId, request));
   }
 
-  Future<void> _record(_Put put) async {
+  Future<int?> _record(_Put put) async {
     puts.add(put);
     final failure = this.failure;
     if (failure != null) throw failure;
+    return status;
   }
 }
 
@@ -515,10 +519,24 @@ void main() {
   });
 
   group('応答の分類', () {
-    test('2xxの応答は受理として扱う', () async {
+    test('204の応答は受理として扱う', () async {
       final result = await sender.send(validSession());
 
       expect(result, _accepted());
+    });
+
+    test('204以外の2xxは、API以外が答えたものとして、一時失敗として扱う', () async {
+      for (final status in [200, 201, 202, 206, 299, null]) {
+        client.status = status;
+
+        final result = await sender.send(validSession());
+
+        expect(
+          result,
+          _retryable('HTTP $status: not the 204 that the API answers'),
+          reason: '$status',
+        );
+      }
     });
 
     test('404は、セッションがないものとして、応答の内容を理由にして扱う', () async {
@@ -902,6 +920,35 @@ void main() {
 
       expect(recovered, const ResendReport(sent: 6));
       expect((await counts())[QueuedEventStatus.sent], 6);
+    });
+
+    test('API以外が200でHTMLを返している間は、どのイベントも送信済みにせず、復旧後にすべて送る', () async {
+      final service = EventResendService(repository, realSender);
+      for (var i = 0; i < 3; i++) {
+        await enqueueLocation(await enqueueSession());
+      }
+      Future<List<QueuedEventStatus>> statuses() async {
+        final rows = await database.select(database.queuedEvents).get();
+        return [for (final row in rows) row.status];
+      }
+
+      adapter.answer = (_) => ResponseBody.fromString(
+        '<html>Sign in to the Wi-Fi</html>',
+        200,
+        headers: {
+          Headers.contentTypeHeader: ['text/html'],
+        },
+      );
+      final captured = await service.resendPending();
+
+      expect(captured.interrupted, isTrue);
+      expect(await statuses(), everyElement(QueuedEventStatus.pending));
+
+      adapter.answer = (_) => ResponseBody.fromString('', 204);
+      final recovered = await service.resendPending();
+
+      expect(recovered, const ResendReport(sent: 6));
+      expect(await statuses(), everyElement(QueuedEventStatus.sent));
     });
   });
 }
