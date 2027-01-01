@@ -16,17 +16,24 @@ class _FakeScheduler implements EventResendScheduler {
   /// The states passed to [handleLifecycle], in order.
   final states = <AppLifecycleState>[];
 
+  /// The calls so far, in order: 'start' and the names of the states.
+  final calls = <String>[];
+
   /// What [start] does.
   Future<void> Function() onStart = () async {};
 
   @override
   Future<void> start() {
     startCount++;
+    calls.add('start');
     return onStart();
   }
 
   @override
-  void handleLifecycle(AppLifecycleState state) => states.add(state);
+  void handleLifecycle(AppLifecycleState state) {
+    states.add(state);
+    calls.add(state.name);
+  }
 
   @override
   Future<ResendReport> resendNow() async => const ResendReport();
@@ -50,6 +57,17 @@ void main() {
     for (final state in states) {
       tester.binding.handleAppLifecycleStateChanged(state);
     }
+  }
+
+  /// Shows [widget] while the app is in the background. No frames are
+  /// scheduled then, so the first one is drawn by hand, as `runApp` does with
+  /// its warm-up frame.
+  Future<void> showInBackground(WidgetTester tester, Widget widget) async {
+    await tester.pumpWidget(widget);
+    tester.binding
+      ..handleBeginFrame(null)
+      ..handleDrawFrame();
+    await tester.pump();
   }
 
   testWidgets('表示されるときにスケジューラーを開始し、childをそのまま表示する', (tester) async {
@@ -155,5 +173,24 @@ void main() {
 
     expect(tester.takeException().toString(), contains('no API base URL'));
     expect(find.byKey(_childKey), findsOneWidget);
+  });
+
+  testWidgets('表示される前にアプリがバックグラウンドにいたら、その状態をスケジューラーへ渡す', (tester) async {
+    addTearDown(
+      () => tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.resumed,
+      ),
+    );
+    moveTo(tester, [AppLifecycleState.paused]);
+    final starting = Completer<void>();
+    final scheduler = _FakeScheduler()..onStart = () => starting.future;
+
+    await showInBackground(tester, _host(scheduler));
+
+    // Right after start, before it has finished, so that the scheduler does
+    // not take the app to be in the foreground; the scheduler ignores states
+    // that come before start.
+    expect(scheduler.calls, ['start', 'paused']);
+    starting.complete();
   });
 }

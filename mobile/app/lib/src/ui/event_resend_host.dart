@@ -37,7 +37,13 @@ class _EventResendHostState extends ConsumerState<EventResendHost> {
       _lifecycle = AppLifecycleListener(
         onStateChange: scheduler.handleLifecycle,
       );
-      await scheduler.start();
+      final started = scheduler.start();
+      // The listener reports only changes from now on, and [start] takes the
+      // app to be in the foreground. The app may already be elsewhere, for
+      // example in the background since before this was built.
+      final current = WidgetsBinding.instance.lifecycleState;
+      if (current != null) scheduler.handleLifecycle(current);
+      await started;
     } catch (error, stackTrace) {
       // A scheduler that is not running has no use for lifecycle changes.
       _disposeLifecycle();
