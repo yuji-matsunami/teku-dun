@@ -915,7 +915,8 @@ void main() {
     test('requeueSessionで戻したセッションは、子がすべて送信済みでも再び送信対象になる', () async {
       final session = await enqueueSession();
       await accept(session);
-      await accept(await enqueueLocation(session));
+      final location = await enqueueLocation(session);
+      await accept(location);
       expect(await repository.sessionsAwaitingSend(), isEmpty);
 
       await repository.requeueSession(session);
@@ -923,8 +924,54 @@ void main() {
       final sessions = await repository.sessionsAwaitingSend();
       expect(sessions.map((s) => s.id), [session]);
       expect(sessions.single.status, QueuedEventStatus.pending);
-      expect(await repository.pendingEvents(session), isEmpty);
+      expect((await repository.pendingEvents(session)).map((e) => e.id), [
+        location,
+      ]);
     });
+
+    test(
+      'requeueSessionは送信済みの子も同じセッションの分だけpendingに戻し、拒否・未送信の子と他のセッションは変えない',
+      () async {
+        final session = await enqueueSession();
+        final other = await enqueueSession();
+        await accept(session);
+        await accept(other);
+        final sentLocation = await enqueueLocation(session, second: 5);
+        final sentSteps = await upsertSteps(session);
+        final rejectedLocation = await enqueueLocation(session, second: 10);
+        final pendingLocation = await enqueueLocation(session, second: 15);
+        final otherLocation = await enqueueLocation(other);
+        await accept(sentLocation);
+        await accept(sentSteps);
+        await reject(rejectedLocation);
+        await accept(otherLocation);
+        final before = {
+          for (final row in await database.select(database.queuedEvents).get())
+            row.id: row,
+        };
+
+        expect(await repository.requeueSession(session), isTrue);
+
+        for (final id in [session, sentLocation, sentSteps]) {
+          expect(
+            await _row(database, id),
+            before[id]!.copyWith(
+              status: QueuedEventStatus.pending,
+              sentAt: const Value(null),
+            ),
+            reason: id,
+          );
+        }
+        for (final id in [
+          rejectedLocation,
+          pendingLocation,
+          other,
+          otherLocation,
+        ]) {
+          expect(await _row(database, id), before[id], reason: id);
+        }
+      },
+    );
 
     test('requeueSessionはsentでないセッション行・セッション以外の行・存在しない行を変えない', () async {
       final pendingSession = await enqueueSession();

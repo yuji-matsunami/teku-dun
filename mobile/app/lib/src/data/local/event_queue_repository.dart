@@ -319,28 +319,42 @@ class EventQueueRepository {
         );
   }
 
-  /// Puts the sent session row [sessionId] back to pending and returns whether
-  /// it was moved.
+  /// Puts the sent session row [sessionId] back to pending, together with its
+  /// events that were sent, and returns whether the session row was moved.
   ///
   /// For when the server answers a session's event with "no such session": it
   /// has lost the session, so the session has to be sent again before its
-  /// events. Returns false and leaves the row alone unless [sessionId] is a
-  /// session row that is `sent`. The attempt history stays as it is.
-  Future<bool> requeueSession(String sessionId) async {
-    final updated =
-        await (_database.update(_events)..where(
-              (t) =>
-                  t.id.equals(sessionId) &
-                  t.kind.equalsValue(QueuedEventKind.session) &
-                  t.status.equalsValue(QueuedEventStatus.sent),
-            ))
-            .write(
-              const QueuedEventsCompanion(
-                status: Value(QueuedEventStatus.pending),
-                sentAt: Value(null),
-              ),
-            );
-    return updated > 0;
+  /// events. The server keeps a session's events only while it has the
+  /// session, so the events it had accepted are gone as well and are sent
+  /// again too. Rejected events stay as they are.
+  ///
+  /// Returns false and leaves every row alone unless [sessionId] is a session
+  /// row that is `sent`. The attempt history stays as it is.
+  Future<bool> requeueSession(String sessionId) {
+    const backToPending = QueuedEventsCompanion(
+      status: Value(QueuedEventStatus.pending),
+      sentAt: Value(null),
+    );
+    return _database.transaction(() async {
+      final updated =
+          await (_database.update(_events)..where(
+                (t) =>
+                    t.id.equals(sessionId) &
+                    t.kind.equalsValue(QueuedEventKind.session) &
+                    t.status.equalsValue(QueuedEventStatus.sent),
+              ))
+              .write(backToPending);
+      if (updated == 0) return false;
+
+      await (_database.update(_events)..where(
+            (t) =>
+                t.sessionId.equals(sessionId) &
+                t.kind.equalsValue(QueuedEventKind.session).not() &
+                t.status.equalsValue(QueuedEventStatus.sent),
+          ))
+          .write(backToPending);
+      return true;
+    });
   }
 
   /// Puts every `sending` row back to pending and returns how many were moved.

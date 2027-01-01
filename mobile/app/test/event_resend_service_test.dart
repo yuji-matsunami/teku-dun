@@ -321,6 +321,25 @@ void main() {
       }
     });
 
+    test('子が404なら、送信済みだった子も次の回でセッションの後に送り直す', () async {
+      final session = await enqueueSession();
+      final first = await enqueueLocation(session, second: 5);
+      final second = await enqueueLocation(session, second: 10);
+      await service.resendPending();
+      // The server loses the session and its events, and a new event comes.
+      final added = await enqueueLocation(session, second: 15);
+      sender.sent.clear();
+      sender.results[added] = const SendSessionMissing('HTTP 404');
+      await service.resendPending();
+      sender.sent.clear();
+      sender.results.clear();
+
+      final report = await service.resendPending();
+
+      expect(sentIds(), [session, first, second, added]);
+      expect(report, const ResendReport(sent: 4));
+    });
+
     test('セッション行が404なら、pendingのまま失敗として残し、子は送らず次のセッションへ進む', () async {
       final missing = await enqueueSession();
       final heldBack = await enqueueLocation(missing);

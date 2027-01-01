@@ -92,8 +92,8 @@ class EventResendService {
   ///   take either, so the pass moves on to the next session.
   /// - [SendSessionMissing]: the row is marked for retry. For an event, the
   ///   server has lost its session, so the session is put back to pending to
-  ///   be sent again first, and the rest of that session waits for the next
-  ///   pass.
+  ///   be sent again first, along with the events of it that had been sent,
+  ///   and the rest of that session waits for the next pass.
   /// - [SendRetryable]: the row is marked for retry and the whole pass stops,
   ///   since a failure like this (no connection, a server that is down) most
   ///   likely hits the next send too.
