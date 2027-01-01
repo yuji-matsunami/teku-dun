@@ -69,10 +69,10 @@ class EventResendScheduler {
   /// Starts the scheduler, treating the app as being in the foreground.
   ///
   /// Rows left `sending` by an earlier run are put back to pending first (see
-  /// [EventResendService.recoverInterrupted]), as that has to happen before
-  /// the first send. Then it starts listening for the device coming online and
-  /// starts the periodic timer and the first pass, without waiting for that
-  /// pass to finish.
+  /// [EventResendService.recoverInterrupted]), which also checks that the
+  /// queue can be used. Then it starts listening for the device coming online
+  /// and starts the periodic timer and the first pass, without waiting for
+  /// that pass to finish.
   ///
   /// Call it once. If recovering fails, the error is thrown and the scheduler
   /// does not run; it cannot be started again.

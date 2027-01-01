@@ -72,6 +72,12 @@ class EventResendService {
   /// under way yet, so a row that is still `sending` can only be a leftover
   /// from a run that stopped in the middle of sending it. Sending is
   /// idempotent on the server, so sending such a row again is safe.
+  ///
+  /// [resendPending] also does this at the start of each pass, so what this
+  /// adds is that it touches the queue before anything is sent: a queue that
+  /// cannot be used, such as a database left with an older schema, fails here
+  /// and can be reported, rather than within a pass, where it only counts as
+  /// a failure worth retrying.
   Future<int> recoverInterrupted() => _queue.resetSendingToPending();
 
   /// Sends what is waiting in the queue, once, and returns what came of it.
@@ -97,6 +103,11 @@ class EventResendService {
   /// the queue and so miss what was added since. Calls made in the meantime
   /// share that one pass.
   ///
+  /// Each pass first puts rows left `sending` back to pending, as
+  /// [recoverInterrupted] does: this service is the only one that sends, so
+  /// such a row was left by an earlier pass that could not record its result.
+  /// Sending it again is safe, since sending is idempotent on the server.
+  ///
   /// An error from the queue itself ends the pass and is thrown. Errors from
   /// the sender are not: they count as [SendRetryable].
   Future<ResendReport> resendPending() {
@@ -113,6 +124,11 @@ class EventResendService {
   }
 
   Future<ResendReport> _sendPending() async {
+    // Only one pass runs at a time, so a row still `sending` now was left by
+    // an earlier pass that failed to record how its send went. Left as it is,
+    // a session row in that state would hold back all of its events.
+    await _queue.resetSendingToPending();
+
     final tally = _Tally();
     for (final session in await _queue.sessionsAwaitingSend()) {
       if (session.status == QueuedEventStatus.pending) {
