@@ -72,6 +72,12 @@ class EventResendService {
   /// under way yet, so a row that is still `sending` can only be a leftover
   /// from a run that stopped in the middle of sending it. Sending is
   /// idempotent on the server, so sending such a row again is safe.
+  ///
+  /// [resendPending] also does this at the start of each pass, so what this
+  /// adds is that it touches the queue before anything is sent: a queue that
+  /// cannot be used, such as a database left with an older schema, fails here
+  /// and can be reported, rather than within a pass, where it only counts as
+  /// a failure worth retrying.
   Future<int> recoverInterrupted() => _queue.resetSendingToPending();
 
   /// Sends what is waiting in the queue, once, and returns what came of it.
@@ -86,8 +92,8 @@ class EventResendService {
   ///   take either, so the pass moves on to the next session.
   /// - [SendSessionMissing]: the row is marked for retry. For an event, the
   ///   server has lost its session, so the session is put back to pending to
-  ///   be sent again first, and the rest of that session waits for the next
-  ///   pass.
+  ///   be sent again first, along with the events of it that had been sent,
+  ///   and the rest of that session waits for the next pass.
   /// - [SendRetryable]: the row is marked for retry and the whole pass stops,
   ///   since a failure like this (no connection, a server that is down) most
   ///   likely hits the next send too.
@@ -96,6 +102,11 @@ class EventResendService {
   /// pass of its own after it, because the running one may already have read
   /// the queue and so miss what was added since. Calls made in the meantime
   /// share that one pass.
+  ///
+  /// Each pass first puts rows left `sending` back to pending, as
+  /// [recoverInterrupted] does: this service is the only one that sends, so
+  /// such a row was left by an earlier pass that could not record its result.
+  /// Sending it again is safe, since sending is idempotent on the server.
   ///
   /// An error from the queue itself ends the pass and is thrown. Errors from
   /// the sender are not: they count as [SendRetryable].
@@ -113,6 +124,11 @@ class EventResendService {
   }
 
   Future<ResendReport> _sendPending() async {
+    // Only one pass runs at a time, so a row still `sending` now was left by
+    // an earlier pass that failed to record how its send went. Left as it is,
+    // a session row in that state would hold back all of its events.
+    await _queue.resetSendingToPending();
+
     final tally = _Tally();
     for (final session in await _queue.sessionsAwaitingSend()) {
       if (session.status == QueuedEventStatus.pending) {

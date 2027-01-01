@@ -59,6 +59,21 @@ class _FakeSender implements WalkEventSender {
   }
 }
 
+/// A queue whose first [markSent] fails after the send, like a database that
+/// is locked just when the result is to be written.
+class _QueueFailingMarkSentOnce extends EventQueueRepository {
+  _QueueFailingMarkSentOnce(super.database);
+
+  var _failed = false;
+
+  @override
+  Future<bool> markSent(String id, int revision) {
+    if (_failed) return super.markSent(id, revision);
+    _failed = true;
+    throw StateError('database is locked');
+  }
+}
+
 /// A queue whose first [sessionsAwaitingSend] waits for [release] and then
 /// fails, like a database error in the middle of a pass.
 class _QueueFailingOnce extends EventQueueRepository {
@@ -306,6 +321,25 @@ void main() {
       }
     });
 
+    test('子が404なら、送信済みだった子も次の回でセッションの後に送り直す', () async {
+      final session = await enqueueSession();
+      final first = await enqueueLocation(session, second: 5);
+      final second = await enqueueLocation(session, second: 10);
+      await service.resendPending();
+      // The server loses the session and its events, and a new event comes.
+      final added = await enqueueLocation(session, second: 15);
+      sender.sent.clear();
+      sender.results[added] = const SendSessionMissing('HTTP 404');
+      await service.resendPending();
+      sender.sent.clear();
+      sender.results.clear();
+
+      final report = await service.resendPending();
+
+      expect(sentIds(), [session, first, second, added]);
+      expect(report, const ResendReport(sent: 4));
+    });
+
     test('セッション行が404なら、pendingのまま失敗として残し、子は送らず次のセッションへ進む', () async {
       final missing = await enqueueSession();
       final heldBack = await enqueueLocation(missing);
@@ -472,10 +506,36 @@ void main() {
       final location = await enqueueLocation(session);
       await claim(session);
       await claim(location);
-      // A row that is still being sent is left alone.
-      expect(await service.resendPending(), const ResendReport());
 
       expect(await service.recoverInterrupted(), 2);
+
+      expect(await service.resendPending(), const ResendReport(sent: 2));
+      expect(sentIds(), [session, location]);
+    });
+  });
+
+  group('結果を記録できなかった行', () {
+    test('セッション行の結果を記録できずに回が失敗しても、次の回でセッションから送り直し、子も送る', () async {
+      final queue = _QueueFailingMarkSentOnce(database);
+      service = EventResendService(queue, sender);
+      final session = await enqueueSession();
+      final locations = [
+        for (final second in [5, 10, 15])
+          await enqueueLocation(session, second: second),
+      ];
+
+      await expectLater(service.resendPending(), throwsStateError);
+      expect((await _row(database, session)).status, QueuedEventStatus.sending);
+
+      expect(await service.resendPending(), const ResendReport(sent: 4));
+      expect(sentIds(), [session, session, ...locations]);
+    });
+
+    test('行が送信中のまま残っていたら、回の始めにpendingに戻して送る', () async {
+      final session = await enqueueSession();
+      final location = await enqueueLocation(session);
+      await claim(session);
+      await claim(location);
 
       expect(await service.resendPending(), const ResendReport(sent: 2));
       expect(sentIds(), [session, location]);

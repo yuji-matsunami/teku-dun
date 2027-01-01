@@ -1,12 +1,16 @@
 import 'dart:async';
 import 'dart:ui' show AppLifecycleState;
 
+import 'package:drift/native.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:teku_dun/src/data/local/app_database.dart';
+import 'package:teku_dun/src/data/local/event_queue_repository.dart';
 import 'package:teku_dun/src/sync/event_resend_scheduler.dart';
 import 'package:teku_dun/src/sync/event_resend_service.dart';
 import 'package:teku_dun/src/sync/network_signal.dart';
+import 'package:teku_dun/src/sync/walk_event_sender.dart';
 
 /// A service that records its calls and answers as told.
 class _FakeService implements EventResendService {
@@ -35,6 +39,26 @@ class _FakeService implements EventResendService {
   Future<ResendReport> resendPending() {
     calls.add('resend');
     return onResend(resendCount);
+  }
+}
+
+/// A sender for which every send takes 5 s and then fails in a way worth
+/// retrying, like a server that cannot be reached within the timeout.
+class _SlowFailingSender implements WalkEventSender {
+  _SlowFailingSender(this._async);
+
+  final FakeAsync _async;
+
+  /// The times, in whole seconds, at which sends started.
+  final starts = <int>[];
+
+  @override
+  Future<SendResult> send(QueuedEvent event) {
+    starts.add(_async.elapsed.inSeconds);
+    return Future.delayed(
+      const Duration(seconds: 5),
+      () => const SendRetryable('connection timeout'),
+    );
   }
 }
 
@@ -653,6 +677,191 @@ void main() {
         scheduler.handleLifecycle(AppLifecycleState.resumed);
         async.flushMicrotasks();
         expect(service.resendCount, 2);
+      });
+    });
+  });
+
+  group('実行中の回があるとき', () {
+    const farOff = Duration(days: 1);
+
+    /// Makes every pass take 5 s and end cut short, and returns the times, in
+    /// whole seconds, at which passes start.
+    List<int> slowFailingPasses(FakeAsync async) {
+      final starts = <int>[];
+      service.onResend = (_) {
+        starts.add(async.elapsed.inSeconds);
+        return Future.delayed(const Duration(seconds: 5), () => interrupted);
+      };
+      return starts;
+    }
+
+    test('実行中に届いたきっかけは、終わった後の1回にまとめ、再送の予約はその回の後にする', () {
+      fakeAsync((async) {
+        final starts = slowFailingPasses(async);
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: farOff,
+        );
+        start(async, scheduler);
+
+        async.elapse(const Duration(seconds: 1));
+        network.goOnline();
+        scheduler.handleLifecycle(AppLifecycleState.resumed);
+        async.elapse(const Duration(seconds: 60));
+
+        // 0–5 s, then the waiting pass at once at 5–10 s, then retries 10 s
+        // and 20 s after the pass before them ended.
+        expect(starts, [0, 5, 20, 45]);
+      });
+    });
+
+    test('実行中に届いたきっかけの回は、始める前にバックグラウンドに入ったら始めない', () {
+      fakeAsync((async) {
+        final starts = slowFailingPasses(async);
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: farOff,
+        );
+        start(async, scheduler);
+
+        async.elapse(const Duration(seconds: 1));
+        network.goOnline();
+        // The signal arrives in a microtask; let it in before the app stops.
+        async.flushMicrotasks();
+        scheduler.handleLifecycle(AppLifecycleState.paused);
+        async.elapse(const Duration(minutes: 10));
+
+        expect(starts, [0]);
+      });
+    });
+
+    test('実行中に届いたきっかけの回は、始める前にdisposeされたら始めない', () {
+      fakeAsync((async) {
+        final starts = slowFailingPasses(async);
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: farOff,
+        );
+        start(async, scheduler);
+
+        async.elapse(const Duration(seconds: 1));
+        network.goOnline();
+        // The signal arrives in a microtask; let it in before the app stops.
+        async.flushMicrotasks();
+        scheduler.dispose();
+        async.elapse(const Duration(minutes: 10));
+
+        expect(starts, [0]);
+      });
+    });
+
+    group('本物のサービスとキューで', () {
+      // The fake service above does not merge calls made during a pass the
+      // way EventResendService does, so these run the real one on a real
+      // queue; only the sending is faked.
+
+      /// Runs [body] with a scheduler over a queue holding one session whose
+      /// sends all take 5 s and fail, and returns when sends started.
+      List<int> withRealService(
+        void Function(FakeAsync async, EventResendScheduler scheduler) body,
+      ) {
+        late List<int> starts;
+        fakeAsync((async) {
+          final database = AppDatabase(NativeDatabase.memory());
+          final queue = EventQueueRepository(database);
+          queue.enqueueSession(DateTime.utc(2026, 1, 1, 10));
+          async.flushMicrotasks();
+          final sender = _SlowFailingSender(async);
+          final scheduler = EventResendScheduler(
+            EventResendService(queue, sender),
+            network,
+            periodicInterval: farOff,
+          );
+          start(async, scheduler);
+
+          body(async, scheduler);
+          starts = sender.starts;
+
+          scheduler.dispose();
+          database.close();
+          async.flushMicrotasks();
+        });
+        return starts;
+      }
+
+      test('実行中に通信復帰とresumedが届いても、終わった後の1回にまとめ、間隔を延ばして再送する', () {
+        final starts = withRealService((async, scheduler) {
+          async.elapse(const Duration(seconds: 1));
+          network.goOnline();
+          scheduler.handleLifecycle(AppLifecycleState.resumed);
+          async.elapse(const Duration(seconds: 60));
+        });
+
+        expect(starts, [0, 5, 20, 45]);
+      });
+
+      final stops = <String, void Function(EventResendScheduler)>{
+        'paused': (scheduler) =>
+            scheduler.handleLifecycle(AppLifecycleState.paused),
+        'dispose': (scheduler) => scheduler.dispose(),
+      };
+      for (final MapEntry(key: name, value: stop) in stops.entries) {
+        test('実行中に通信復帰が届いた直後に$nameになったら、その後は送らない', () {
+          final starts = withRealService((async, scheduler) {
+            async.elapse(const Duration(seconds: 1));
+            network.goOnline();
+            // The signal arrives in a microtask; let it in before the app stops.
+            async.flushMicrotasks();
+            stop(scheduler);
+            async.elapse(const Duration(minutes: 10));
+          });
+
+          expect(starts, [0]);
+        });
+      }
+    });
+
+    test('実行中は、定期タイマーでは次の回を積まない', () {
+      fakeAsync((async) {
+        final firstPass = Completer<ResendReport>();
+        service.onResend = (call) =>
+            call == 1 ? firstPass.future : Future.value(const ResendReport());
+        start(async, EventResendScheduler(service, network));
+
+        async.elapse(const Duration(seconds: 61));
+        firstPass.complete(const ResendReport());
+        async.flushMicrotasks();
+        expect(service.resendCount, 1);
+
+        async.elapse(const Duration(seconds: 59));
+        expect(service.resendCount, 2);
+      });
+    });
+
+    test('実行中に呼んだresendNowは、バックグラウンドでも終わった後に送り、その回のレポートを返す', () {
+      fakeAsync((async) {
+        final firstPass = Completer<ResendReport>();
+        service.onResend = (call) => call == 1
+            ? firstPass.future
+            : Future.value(const ResendReport(sent: 3));
+        final scheduler = EventResendScheduler(
+          service,
+          network,
+          periodicInterval: farOff,
+        );
+        start(async, scheduler);
+        ResendReport? report;
+
+        scheduler.resendNow().then((r) => report = r);
+        scheduler.handleLifecycle(AppLifecycleState.paused);
+        firstPass.complete(interrupted);
+        async.flushMicrotasks();
+
+        expect(service.resendCount, 2);
+        expect(report?.sent, 3);
       });
     });
   });
