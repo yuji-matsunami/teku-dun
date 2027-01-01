@@ -268,6 +268,12 @@ func TestWalkHTTPMapsDomainErrorsAndHidesStorageDetails(t *testing.T) {
 			wantCode:   invalidRequestCode,
 		},
 		{
+			name:       "event time ahead of the server clock",
+			serviceErr: walk.ErrFutureTime,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   futureTimeCode,
+		},
+		{
 			name:       "missing session",
 			serviceErr: walk.ErrNotFound,
 			wantStatus: http.StatusNotFound,

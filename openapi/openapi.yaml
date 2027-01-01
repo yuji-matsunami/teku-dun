@@ -181,7 +181,12 @@ components:
         pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
   responses:
     BadRequest:
-      description: The request body or path parameter is invalid.
+      description: |
+        The request body or path parameter is invalid. The code is
+        `future_time` when a device-recorded time is more than five minutes
+        ahead of the server clock; the same request is accepted once that time
+        is no longer that far ahead, so the client can send it again later.
+        Any other invalid request has the code `invalid_request`.
       content:
         application/json:
           schema:
@@ -264,7 +269,7 @@ components:
         recorded_at:
           type: string
           format: date-time
-          description: Device-recorded time in RFC 3339 format; requests more than five minutes in the future are invalid.
+          description: Device-recorded time in RFC 3339 format; requests more than five minutes in the future are refused with the code `future_time`.
         latitude:
           type: number
           format: double
