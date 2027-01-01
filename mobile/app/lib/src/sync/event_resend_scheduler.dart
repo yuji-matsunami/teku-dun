@@ -15,8 +15,9 @@ enum _Phase { created, starting, running, disposed }
 /// and sending from the background is a separate piece of work. [resendNow] is
 /// the exception, since someone asked for it.
 ///
-/// The service runs one pass at a time, so triggers that fire close together
-/// do no harm; each one just asks for a pass.
+/// One pass runs at a time. Triggers that fire while a pass is under way share
+/// a single pass that starts once it has ended, and the backoff counts each
+/// pass once, however many triggers asked for it.
 class EventResendScheduler {
   /// Creates a scheduler for [_service] that listens to [_network].
   ///
@@ -54,6 +55,16 @@ class EventResendScheduler {
   StreamSubscription<void>? _onlineSubscription;
   Timer? _periodicTimer;
   Timer? _backoffTimer;
+
+  /// Whether a pass is under way.
+  bool _passRunning = false;
+
+  /// The pass asked for by triggers that fired while a pass was under way. It
+  /// starts once that pass has ended.
+  Completer<ResendReport>? _waitingPass;
+
+  /// Whether [_waitingPass] was asked for through [resendNow].
+  bool _waitingPassRequested = false;
 
   /// Starts the scheduler, treating the app as being in the foreground.
   ///
@@ -119,10 +130,11 @@ class EventResendScheduler {
   /// came of it. Its result is treated like that of any other pass, so a retry
   /// may be scheduled after it.
   ///
-  /// It runs whether or not the app is in the foreground. If the service
-  /// throws, the error is rethrown here once it has been treated as a pass
-  /// that was cut short.
-  Future<ResendReport> resendNow() => _runPass();
+  /// It runs whether or not the app is in the foreground. If a pass is already
+  /// under way, it runs once that one has ended. If the service throws, the
+  /// error is rethrown here once it has been treated as a pass that was cut
+  /// short.
+  Future<ResendReport> resendNow() => _requestPass(requested: true);
 
   /// Stops listening and cancels the timers.
   ///
@@ -142,9 +154,10 @@ class EventResendScheduler {
   void _startPeriodicTimer() {
     _periodicTimer?.cancel();
     _periodicTimer = Timer.periodic(_periodicInterval, (_) {
-      // A scheduled retry means the last pass was cut short; the backoff
+      // A scheduled retry means the last pass was cut short, and a pass under
+      // way decides what comes next when it ends; either way the backoff
       // decides when to try again.
-      if (_backoffTimer == null) _startPass();
+      if (_backoffTimer == null && !_passRunning) _startPass();
     });
   }
 
@@ -152,37 +165,84 @@ class EventResendScheduler {
   /// waiting for the result.
   void _startPass() {
     // A failure has already been dealt with by scheduling a retry.
-    _runPass().ignore();
+    _requestPass(requested: false).ignore();
+  }
+
+  /// Runs a pass now, or once the pass under way has ended.
+  ///
+  /// Requests made while a pass is under way share one waiting pass. Unless
+  /// one of them was [requested] through [resendNow], that pass is dropped if
+  /// by then the app is no longer in the foreground or the scheduler has been
+  /// disposed.
+  Future<ResendReport> _requestPass({required bool requested}) {
+    if (!_passRunning) return _runPass();
+    _waitingPassRequested |= requested;
+    return (_waitingPass ??= Completer<ResendReport>()).future;
   }
 
   Future<ResendReport> _runPass() async {
+    _passRunning = true;
     // This pass takes the place of a scheduled retry.
     _cancelBackoff();
     final ResendReport report;
     try {
       report = await _service.resendPending();
     } catch (_) {
-      _planRetry(interrupted: true);
+      _endPass(interrupted: true);
       rethrow;
     }
-    _planRetry(interrupted: report.interrupted);
+    _endPass(interrupted: report.interrupted);
     return report;
   }
 
-  void _planRetry({required bool interrupted}) {
+  /// Decides what follows the pass that has just ended: the waiting pass if
+  /// there is one, otherwise a retry if the pass was [interrupted].
+  ///
+  /// Either way the backoff moves on once per pass, so a pass that many
+  /// triggers waited for counts as one failure.
+  void _endPass({required bool interrupted}) {
+    _passRunning = false;
+    final delay = _advanceBackoff(interrupted: interrupted);
+
+    final waiting = _waitingPass;
+    final requested = _waitingPassRequested;
+    _waitingPass = null;
+    _waitingPassRequested = false;
+    if (waiting != null) {
+      // The waiting pass takes the place of a retry. Its trigger (coming
+      // online, say) came after the pass that just ended had started.
+      if (requested || _canStartAutomatically) {
+        waiting.complete(_runPass());
+      } else {
+        // Only the scheduler's own triggers wait here, and none of them
+        // looks at the report.
+        waiting.complete(const ResendReport());
+      }
+      return;
+    }
+
+    if (delay != null && _canStartAutomatically) {
+      _backoffTimer = Timer(delay, _startPass);
+    }
+  }
+
+  /// Moves the backoff on after a pass and returns how long to wait before a
+  /// retry, or null if the pass was not [interrupted] and needs none.
+  Duration? _advanceBackoff({required bool interrupted}) {
     _cancelBackoff();
     if (!interrupted) {
       _backoff = _initialBackoff;
-      return;
+      return null;
     }
 
     final delay = _backoff;
     final doubled = delay * 2;
     _backoff = doubled > _maxBackoff ? _maxBackoff : doubled;
-    if (_phase == _Phase.running && _foreground) {
-      _backoffTimer = Timer(delay, _startPass);
-    }
+    return delay;
   }
+
+  /// Whether a pass may start without anyone asking for it.
+  bool get _canStartAutomatically => _phase == _Phase.running && _foreground;
 
   void _cancelBackoff() {
     _backoffTimer?.cancel();
