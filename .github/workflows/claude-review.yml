@@ -83,6 +83,9 @@ jobs:
           allow_fork_prs: "false"
           # TODO: 調査用。原因が分かったら削除する（Step Summary は公開される）
           display_report: "true"
+          # サブエージェントをバックグラウンドで起動すると、親の応答が終わった時点で
+          # セッションが終了し、レビュアーの結果を待たずに終わるため無効にする。
+          settings: '{"env": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}}'
           plugin_marketplaces: ${{ runner.temp }}/pstack-claude
           plugins: pstack@pstack-claude
           prompt: |
@@ -93,6 +96,7 @@ jobs:
             pstack:interrogate スキルを使い、このPRの変更（BASE とのマージベースから HEAD まで）をレビューしてください。
             意図はPRのタイトル・本文とコミットから読み取り、ユーザーへの質問はしないでください。
             変更が小さい場合や設定ファイルだけの場合でも、スキルの Fan out（敵対レビュアーの並列起動）と Verify を省略しないでください。
+            この環境では応答を終えるとセッションも終了します。サブエージェントはバックグラウンドにせず、1つのメッセージで並列に起動し、全員の結果を受け取ってから次に進んでください。
             ファイルの変更・コミット・push はしないでください。
             最後に、スキルの Output 形式（Intent / Findings / Dropped）を日本語でまとめ、
             `gh pr comment ${{ github.event.pull_request.number }} --body-file <file>` で1件のコメントとして投稿してください。
