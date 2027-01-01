@@ -1,0 +1,119 @@
+name: Claude review
+
+# PRを開いた人自身の Claude サブスクリプショントークンで pstack:interrogate を実行し、結果をPRにコメントする。
+# トークンは Environment "claude-review-<GitHubログイン名>" の Secret CLAUDE_CODE_OAUTH_TOKEN に置く。
+# Environment が無い人のPRでは何も実行しない。
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # フォークからのPRと、書き込み権限を持たない人のPRは実行しない。
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: claude-review-${{ github.event.pull_request.user.login }}
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check token
+        id: token
+        env:
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::notice::Environment claude-review-${{ github.event.pull_request.user.login }} に CLAUDE_CODE_OAUTH_TOKEN が無いため、レビューをスキップします。"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.token.outputs.present == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.token.outputs.present == 'true'
+        with:
+          go-version-file: api/go.mod
+          cache-dependency-path: api/go.sum
+
+      - name: Configure pstack models
+        if: steps.token.outputs.present == 'true'
+        run: |
+          mkdir -p ~/.claude
+          printf '%s\n' '@~/.claude/pstack-models.md' > ~/.claude/CLAUDE.md
+          printf '%s\n' \
+            'interrogate reviewers: opus, sonnet, haiku' \
+            'default effort: medium' \
+            'session hook: off' > ~/.claude/pstack-models.md
+
+      # claude-code-action はマーケットプレイスの Git URL に ref を指定できないため、
+      # コミット固定で取得したローカルディレクトリを渡す。
+      - name: Fetch pinned pstack marketplace
+        if: steps.token.outputs.present == 'true'
+        env:
+          PSTACK_REPO: https://github.com/michael-denyer/pstack-claude.git
+          PSTACK_SHA: 8f21b64b98fdeb0b509e38040bd6159676451b9d # pstack 1.0.4
+        run: |
+          dir="$RUNNER_TEMP/pstack-claude"
+          git init -q "$dir"
+          git -C "$dir" fetch -q --depth 1 "$PSTACK_REPO" "$PSTACK_SHA"
+          git -C "$dir" checkout -q FETCH_HEAD
+
+      - uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
+        if: steps.token.outputs.present == 'true'
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allow_fork_prs: "false"
+          # サブエージェントをバックグラウンドで起動すると、親の応答が終わった時点で
+          # セッションが終了し、レビュアーの結果を待たずに終わるため無効にする。
+          settings: '{"env": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}}'
+          plugin_marketplaces: ${{ runner.temp }}/pstack-claude
+          plugins: pstack@pstack-claude
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+            BASE: origin/${{ github.event.pull_request.base.ref }}
+
+            pstack:interrogate スキルを使い、このPRの変更（BASE とのマージベースから HEAD まで）をレビューしてください。
+            意図はPRのタイトル・本文とコミットから読み取り、ユーザーへの質問はしないでください。
+            変更が小さい場合や設定ファイルだけの場合でも、スキルの Fan out（敵対レビュアーの並列起動）と Verify を省略しないでください。
+            この環境では応答を終えるとセッションも終了します。サブエージェントはバックグラウンドにせず、1つのメッセージで並列に起動し、全員の結果を受け取ってから次に進んでください。
+            ファイルの変更・コミット・push はしないでください。
+            最後に、スキルの Output 形式（Intent / Findings / Dropped）を日本語でまとめ、
+            `gh pr comment ${{ github.event.pull_request.number }} --body-file <file>` で1件のコメントとして投稿してください。
+          claude_args: >-
+            --model opus
+            --allowedTools "Skill,Agent,Read,Grep,Glob,Write,Edit,Bash"
+
+      # Claude が投稿せずに正常終了した場合も失敗として検知する。
+      - name: Verify review comment
+        if: steps.token.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SINCE: ${{ steps.token.outputs.started_at }}
+        run: |
+          count=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?since=$SINCE" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]")] | length')
+          if [ "$count" -eq 0 ]; then
+            echo "::error::レビューコメントが投稿されていません。"
+            exit 1
+          fi
