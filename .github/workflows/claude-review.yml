@@ -62,15 +62,26 @@ jobs:
             'default effort: medium' \
             'session hook: off' > ~/.claude/pstack-models.md
 
+      # claude-code-action はマーケットプレイスの Git URL に ref を指定できないため、
+      # コミット固定で取得したローカルディレクトリを渡す。
+      - name: Fetch pinned pstack marketplace
+        if: steps.token.outputs.present == 'true'
+        env:
+          PSTACK_REPO: https://github.com/michael-denyer/pstack-claude.git
+          PSTACK_SHA: 8f21b64b98fdeb0b509e38040bd6159676451b9d # pstack 1.0.4
+        run: |
+          dir="$RUNNER_TEMP/pstack-claude"
+          git init -q "$dir"
+          git -C "$dir" fetch -q --depth 1 "$PSTACK_REPO" "$PSTACK_SHA"
+          git -C "$dir" checkout -q FETCH_HEAD
+
       - uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1
         if: steps.token.outputs.present == 'true'
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           allow_fork_prs: "false"
-          # TODO: 調査用。原因が分かったら削除する（Step Summary は公開される）
-          display_report: "true"
-          plugin_marketplaces: https://github.com/michael-denyer/pstack-claude.git
+          plugin_marketplaces: ${{ runner.temp }}/pstack-claude
           plugins: pstack@pstack-claude
           prompt: |
             REPO: ${{ github.repository }}
@@ -79,8 +90,10 @@ jobs:
 
             pstack:interrogate スキルを使い、このPRの変更（BASE とのマージベースから HEAD まで）をレビューしてください。
             意図はPRのタイトル・本文とコミットから読み取り、ユーザーへの質問はしないでください。
+            変更が小さい場合や設定ファイルだけの場合でも、スキルの Fan out（敵対レビュアーの並列起動）と Verify を省略しないでください。
             ファイルの変更・コミット・push はしないでください。
             最後に、スキルの Output 形式（Intent / Findings / Dropped）を日本語でまとめ、
             `gh pr comment ${{ github.event.pull_request.number }} --body-file <file>` で1件のコメントとして投稿してください。
           claude_args: >-
+            --model opus
             --allowedTools "Skill,Agent,Read,Grep,Glob,Write,Edit,Bash"
