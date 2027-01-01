@@ -104,7 +104,9 @@ class EventQueueRepository {
   /// its payload is replaced, and it is pending again whatever state it was in
   /// (even sent, or being sent right now), so the server's copy gets
   /// overwritten. [start] and [end] must stay the same across revisions; the
-  /// server rejects changes to them.
+  /// server rejects changes to them. A different [start] is refused here, but
+  /// a different [end] is not noticed: it is kept only in the payload, which
+  /// is replaced as given.
   ///
   /// If there is no such event, a new one is added at revision 1, under
   /// [eventId] if given.
@@ -114,7 +116,8 @@ class EventQueueRepository {
   ///
   /// Throws an [ArgumentError] if [sessionId] was not queued with
   /// [enqueueSession], if [eventId] belongs to something other than a steps
-  /// event of [sessionId], or if [eventId] is not queued but another steps
+  /// event of [sessionId], if [eventId] is queued but its interval starts at a
+  /// time other than [start], or if [eventId] is not queued but another steps
   /// event already starts at [start].
   Future<String> upsertSteps({
     required String sessionId,
@@ -160,6 +163,17 @@ class EventQueueRepository {
           eventId,
           'eventId',
           'is not a steps event of session $sessionId',
+        );
+      }
+      // Events are found by interval through `captured_at`, which this update
+      // leaves alone. Letting the start change would make the payload and the
+      // lookup disagree, and a second row could be added for the new interval.
+      if (!existing.capturedAt.isAtSameMomentAs(startUtc)) {
+        throw ArgumentError.value(
+          start,
+          'start',
+          'differs from ${existing.capturedAt.toIso8601String()}, the start '
+              'of steps event ${existing.id}',
         );
       }
       await (_database.update(
@@ -303,6 +317,44 @@ class EventQueueRepository {
         .write(
           const QueuedEventsCompanion(status: Value(QueuedEventStatus.pending)),
         );
+  }
+
+  /// Puts the sent session row [sessionId] back to pending, together with its
+  /// events that were sent, and returns whether the session row was moved.
+  ///
+  /// For when the server answers a session's event with "no such session": it
+  /// has lost the session, so the session has to be sent again before its
+  /// events. The server keeps a session's events only while it has the
+  /// session, so the events it had accepted are gone as well and are sent
+  /// again too. Rejected events stay as they are.
+  ///
+  /// Returns false and leaves every row alone unless [sessionId] is a session
+  /// row that is `sent`. The attempt history stays as it is.
+  Future<bool> requeueSession(String sessionId) {
+    const backToPending = QueuedEventsCompanion(
+      status: Value(QueuedEventStatus.pending),
+      sentAt: Value(null),
+    );
+    return _database.transaction(() async {
+      final updated =
+          await (_database.update(_events)..where(
+                (t) =>
+                    t.id.equals(sessionId) &
+                    t.kind.equalsValue(QueuedEventKind.session) &
+                    t.status.equalsValue(QueuedEventStatus.sent),
+              ))
+              .write(backToPending);
+      if (updated == 0) return false;
+
+      await (_database.update(_events)..where(
+            (t) =>
+                t.sessionId.equals(sessionId) &
+                t.kind.equalsValue(QueuedEventKind.session).not() &
+                t.status.equalsValue(QueuedEventStatus.sent),
+          ))
+          .write(backToPending);
+      return true;
+    });
   }
 
   /// Puts every `sending` row back to pending and returns how many were moved.

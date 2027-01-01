@@ -441,6 +441,54 @@ void main() {
       expect(await database.select(database.queuedEvents).get(), before);
     });
 
+    test('既存のeventIdに別の開始時刻を渡すとArgumentErrorになり、何も変えない', () async {
+      final sessionId = await enqueueSession();
+      final id = await upsertSteps(sessionId, minute: 1, steps: 10);
+      final before = await database.select(database.queuedEvents).get();
+
+      await expectLater(
+        upsertSteps(sessionId, eventId: id, minute: 2, steps: 25),
+        throwsArgumentError,
+      );
+
+      expect(await database.select(database.queuedEvents).get(), before);
+    });
+
+    test('別の行がある区間の開始時刻を既存のeventIdに渡しても、どの行も変えない', () async {
+      final sessionId = await enqueueSession();
+      final first = await upsertSteps(sessionId, minute: 1, steps: 10);
+      await upsertSteps(sessionId, minute: 2, steps: 20);
+      await accept(first);
+      final before = await database.select(database.queuedEvents).get();
+
+      await expectLater(
+        upsertSteps(sessionId, eventId: first, minute: 2, steps: 25),
+        throwsArgumentError,
+      );
+
+      expect(await database.select(database.queuedEvents).get(), before);
+    });
+
+    test('UTC以外のDateTimeで渡しても、同じ瞬間の開始時刻ならeventIdの行を更新できる', () async {
+      final sessionId = await enqueueSession();
+      final id = await upsertSteps(sessionId, minute: 1, steps: 10);
+
+      // The upsertSteps helper always passes UTC values, so call the
+      // repository directly.
+      final again = await repository.upsertSteps(
+        sessionId: sessionId,
+        eventId: id,
+        start: sessionStart.add(const Duration(minutes: 1)).toLocal(),
+        end: sessionStart.add(const Duration(minutes: 2)).toLocal(),
+        steps: 25,
+      );
+
+      expect(again, id);
+      final row = await _row(database, id);
+      expect(row.revision, 2);
+      expect(_payload(row)['steps'], 25);
+    });
+
     test('同じ区間の保存が同時に呼ばれても、行は1つのまま更新する', () async {
       final sessionId = await enqueueSession();
 
@@ -840,6 +888,113 @@ void main() {
       expect(await repository.requeueRejected(id: _uuid(99)), 0);
 
       expect((await _row(database, id)).status, QueuedEventStatus.pending);
+    });
+
+    test('requeueSessionはsentのセッション行をpendingに戻してsentAtを消し、試行履歴は残す', () async {
+      final session = await enqueueSession();
+      final first = await claim(session);
+      await repository.markRetryable(session, first.revision, 'HTTP 503');
+      await accept(session);
+      final before = await _row(database, session);
+      expect(before.status, QueuedEventStatus.sent);
+      expect(before.sentAt, now);
+      expect(before.attemptCount, 1);
+
+      expect(await repository.requeueSession(session), isTrue);
+
+      // Nothing but the status and sentAt changes.
+      expect(
+        await _row(database, session),
+        before.copyWith(
+          status: QueuedEventStatus.pending,
+          sentAt: const Value(null),
+        ),
+      );
+    });
+
+    test('requeueSessionで戻したセッションは、子がすべて送信済みでも再び送信対象になる', () async {
+      final session = await enqueueSession();
+      await accept(session);
+      final location = await enqueueLocation(session);
+      await accept(location);
+      expect(await repository.sessionsAwaitingSend(), isEmpty);
+
+      await repository.requeueSession(session);
+
+      final sessions = await repository.sessionsAwaitingSend();
+      expect(sessions.map((s) => s.id), [session]);
+      expect(sessions.single.status, QueuedEventStatus.pending);
+      expect((await repository.pendingEvents(session)).map((e) => e.id), [
+        location,
+      ]);
+    });
+
+    test(
+      'requeueSessionは送信済みの子も同じセッションの分だけpendingに戻し、拒否・未送信の子と他のセッションは変えない',
+      () async {
+        final session = await enqueueSession();
+        final other = await enqueueSession();
+        await accept(session);
+        await accept(other);
+        final sentLocation = await enqueueLocation(session, second: 5);
+        final sentSteps = await upsertSteps(session);
+        final rejectedLocation = await enqueueLocation(session, second: 10);
+        final pendingLocation = await enqueueLocation(session, second: 15);
+        final otherLocation = await enqueueLocation(other);
+        await accept(sentLocation);
+        await accept(sentSteps);
+        await reject(rejectedLocation);
+        await accept(otherLocation);
+        final before = {
+          for (final row in await database.select(database.queuedEvents).get())
+            row.id: row,
+        };
+
+        expect(await repository.requeueSession(session), isTrue);
+
+        for (final id in [session, sentLocation, sentSteps]) {
+          expect(
+            await _row(database, id),
+            before[id]!.copyWith(
+              status: QueuedEventStatus.pending,
+              sentAt: const Value(null),
+            ),
+            reason: id,
+          );
+        }
+        for (final id in [
+          rejectedLocation,
+          pendingLocation,
+          other,
+          otherLocation,
+        ]) {
+          expect(await _row(database, id), before[id], reason: id);
+        }
+      },
+    );
+
+    test('requeueSessionはsentでないセッション行・セッション以外の行・存在しない行を変えない', () async {
+      final pendingSession = await enqueueSession();
+      final sendingSession = await enqueueSession();
+      final rejectedSession = await enqueueSession();
+      final sentSession = await enqueueSession();
+      final sentLocation = await enqueueLocation(sentSession);
+      final sentSteps = await upsertSteps(sentSession);
+      await claim(sendingSession);
+      await reject(rejectedSession);
+      await accept(sentSession);
+      await accept(sentLocation);
+      await accept(sentSteps);
+      final before = await database.select(database.queuedEvents).get();
+
+      expect(await repository.requeueSession(pendingSession), isFalse);
+      expect(await repository.requeueSession(sendingSession), isFalse);
+      expect(await repository.requeueSession(rejectedSession), isFalse);
+      expect(await repository.requeueSession(sentLocation), isFalse);
+      expect(await repository.requeueSession(sentSteps), isFalse);
+      expect(await repository.requeueSession(_uuid(99)), isFalse);
+
+      expect(await database.select(database.queuedEvents).get(), before);
     });
 
     test('resetSendingToPendingはsendingだけをpendingに戻して件数を返す', () async {
