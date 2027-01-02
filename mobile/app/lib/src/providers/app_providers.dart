@@ -1,3 +1,4 @@
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:drift_flutter/drift_flutter.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:teku_dun_api_client/teku_dun_api_client.dart';
@@ -6,6 +7,11 @@ import '../config/app_config.dart';
 import '../data/local/app_database.dart';
 import '../data/local/event_queue_repository.dart';
 import '../gateway/health_gateway.dart';
+import '../sync/api_walk_event_sender.dart';
+import '../sync/event_resend_scheduler.dart';
+import '../sync/event_resend_service.dart';
+import '../sync/network_signal.dart';
+import '../sync/walk_event_sender.dart';
 
 final appConfigProvider = Provider<AppConfig>((ref) {
   return AppConfig.fromEnvironment();
@@ -37,3 +43,28 @@ final healthCheckProvider = FutureProvider.autoDispose<HealthCheck>(
   // invisibly in the background.
   retry: (_, _) => null,
 );
+
+final walkEventSenderProvider = Provider<WalkEventSender>((ref) {
+  final walkApi = ref.watch(apiClientProvider).getWalkApi();
+  return ApiWalkEventSender(GeneratedWalkClient(walkApi));
+});
+
+final eventResendServiceProvider = Provider<EventResendService>((ref) {
+  return EventResendService(
+    ref.watch(eventQueueRepositoryProvider),
+    ref.watch(walkEventSenderProvider),
+  );
+});
+
+final networkSignalProvider = Provider<NetworkSignal>((ref) {
+  return ConnectivityNetworkSignal(Connectivity().onConnectivityChanged);
+});
+
+final eventResendSchedulerProvider = Provider<EventResendScheduler>((ref) {
+  final scheduler = EventResendScheduler(
+    ref.watch(eventResendServiceProvider),
+    ref.watch(networkSignalProvider),
+  );
+  ref.onDispose(scheduler.dispose);
+  return scheduler;
+});

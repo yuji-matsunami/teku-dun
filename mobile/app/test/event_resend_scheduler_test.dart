@@ -183,6 +183,105 @@ void main() {
         expect(network.controller.hasListener, isFalse);
       });
     });
+
+    for (final state in [
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.detached,
+    ]) {
+      test('sendingの行を戻している間に$stateになったら、定期タイマーも1回目の再送も始めない', () {
+        fakeAsync((async) {
+          service.recovering = Completer<int>();
+          final scheduler = EventResendScheduler(service, network);
+          scheduler.start();
+          async.flushMicrotasks();
+
+          scheduler.handleLifecycle(state);
+          service.recovering!.complete(0);
+          async.elapse(const Duration(minutes: 10));
+
+          expect(service.calls, ['recover']);
+        });
+      });
+    }
+
+    test('sendingの行を戻している間にバックグラウンドへ移っても、通信復帰の購読は始める', () {
+      fakeAsync((async) {
+        service.recovering = Completer<int>();
+        final scheduler = EventResendScheduler(service, network);
+        scheduler.start();
+        async.flushMicrotasks();
+        scheduler.handleLifecycle(AppLifecycleState.paused);
+
+        service.recovering!.complete(0);
+        async.flushMicrotasks();
+        expect(network.controller.hasListener, isTrue);
+
+        // It is a hint only; the background does not send.
+        network.goOnline();
+        async.flushMicrotasks();
+        expect(service.resendCount, 0);
+      });
+    });
+
+    test('sendingの行を戻している間にバックグラウンドへ移っていたら、前面に戻ったときに再送を始め、定期タイマーも動かす', () {
+      fakeAsync((async) {
+        service.recovering = Completer<int>();
+        final scheduler = EventResendScheduler(service, network);
+        scheduler.start();
+        async.flushMicrotasks();
+        scheduler.handleLifecycle(AppLifecycleState.paused);
+        service.recovering!.complete(0);
+        async.elapse(const Duration(minutes: 5));
+        expect(service.resendCount, 0);
+
+        scheduler.handleLifecycle(AppLifecycleState.resumed);
+        async.flushMicrotasks();
+        expect(service.resendCount, 1);
+
+        async.elapse(const Duration(minutes: 1));
+        expect(service.resendCount, 2);
+      });
+    });
+
+    test('sendingの行を戻している間にバックグラウンドへ移っても、前面に戻ってから戻し終えたら、普通に始める', () {
+      fakeAsync((async) {
+        service.recovering = Completer<int>();
+        final scheduler = EventResendScheduler(service, network);
+        scheduler.start();
+        async.flushMicrotasks();
+        scheduler.handleLifecycle(AppLifecycleState.paused);
+
+        // Coming back does not start anything yet; start() does that.
+        scheduler.handleLifecycle(AppLifecycleState.resumed);
+        async.flushMicrotasks();
+        expect(service.calls, ['recover']);
+
+        service.recovering!.complete(0);
+        async.flushMicrotasks();
+        expect(service.calls, ['recover', 'resend']);
+
+        async.elapse(const Duration(minutes: 1));
+        expect(service.resendCount, 2);
+      });
+    });
+
+    test('sendingの行を戻している間にinactiveになっても、前面のままとして始める', () {
+      fakeAsync((async) {
+        service.recovering = Completer<int>();
+        final scheduler = EventResendScheduler(service, network);
+        scheduler.start();
+        async.flushMicrotasks();
+
+        scheduler.handleLifecycle(AppLifecycleState.inactive);
+        service.recovering!.complete(0);
+        async.flushMicrotasks();
+        expect(service.calls, ['recover', 'resend']);
+
+        async.elapse(const Duration(minutes: 1));
+        expect(service.resendCount, 2);
+      });
+    });
   });
 
   group('再送のきっかけ', () {

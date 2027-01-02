@@ -46,6 +46,9 @@ class EventResendScheduler {
   final Duration _maxBackoff;
 
   _Phase _phase = _Phase.created;
+
+  /// Whether the app is in the foreground. It is taken to be from [start] on,
+  /// until [handleLifecycle] says otherwise.
   bool _foreground = false;
 
   /// How long to wait before the next scheduled pass, if the one now running
@@ -66,13 +69,16 @@ class EventResendScheduler {
   /// Whether [_waitingPass] was asked for through [resendNow].
   bool _waitingPassRequested = false;
 
-  /// Starts the scheduler, treating the app as being in the foreground.
+  /// Starts the scheduler, treating the app as being in the foreground until
+  /// [handleLifecycle] says otherwise.
   ///
   /// Rows left `sending` by an earlier run are put back to pending first (see
   /// [EventResendService.recoverInterrupted]), which also checks that the
   /// queue can be used. Then it starts listening for the device coming online
-  /// and starts the periodic timer and the first pass, without waiting for
-  /// that pass to finish.
+  /// and, if the app is still in the foreground, starts the periodic timer and
+  /// the first pass, without waiting for that pass to finish. If the app went
+  /// to the background while the rows were being put back, those two wait
+  /// until it comes back.
   ///
   /// Call it once. If recovering fails, the error is thrown and the scheduler
   /// does not run; it cannot be started again.
@@ -81,11 +87,11 @@ class EventResendScheduler {
       throw StateError('The scheduler can only be started once.');
     }
     _phase = _Phase.starting;
+    _foreground = true;
     await _service.recoverInterrupted();
     if (_phase == _Phase.disposed) return;
 
     _phase = _Phase.running;
-    _foreground = true;
     _onlineSubscription = _network.onOnline.listen(
       (_) {
         if (_foreground) _startPass();
@@ -94,8 +100,10 @@ class EventResendScheduler {
       // triggers still work without it.
       onError: (Object _) {},
     );
-    _startPeriodicTimer();
-    _startPass();
+    if (_foreground) {
+      _startPeriodicTimer();
+      _startPass();
+    }
   }
 
   /// Tells the scheduler that the app moved to [state], as reported by an
@@ -104,14 +112,21 @@ class EventResendScheduler {
   /// On [AppLifecycleState.resumed] a pass starts and the periodic timer runs
   /// again. On [AppLifecycleState.paused], [AppLifecycleState.hidden] and
   /// [AppLifecycleState.detached] the periodic timer and any scheduled retry
-  /// are cancelled. Ignored unless the scheduler is running.
+  /// are cancelled.
+  ///
+  /// Ignored before [start] is called and after [dispose]. While [start] is
+  /// still putting rows back to pending, only whether the app is in the
+  /// foreground is noted, and [start] acts on it when it gets that far.
   void handleLifecycle(AppLifecycleState state) {
-    if (_phase != _Phase.running) return;
+    if (_phase != _Phase.starting && _phase != _Phase.running) return;
     switch (state) {
       case AppLifecycleState.resumed:
         _foreground = true;
-        _startPeriodicTimer();
-        _startPass();
+        // While starting, [start] does this once it has finished.
+        if (_phase == _Phase.running) {
+          _startPeriodicTimer();
+          _startPass();
+        }
       case AppLifecycleState.paused ||
           AppLifecycleState.hidden ||
           AppLifecycleState.detached:

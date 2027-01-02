@@ -8,7 +8,7 @@ import 'package:teku_dun_api_client/api.dart';
 ## Properties
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
-**recordedAt** | [**DateTime**](DateTime.md) | Device-recorded time in RFC 3339 format; requests more than five minutes in the future are invalid. | 
+**recordedAt** | [**DateTime**](DateTime.md) | Device-recorded time in RFC 3339 format; requests more than five minutes in the future are refused with the code `future_time`. | 
 **latitude** | **double** | Latitude in decimal degrees. | 
 **longitude** | **double** | Longitude in decimal degrees. | 
 **accuracyM** | **double** | Horizontal accuracy in metres. | 

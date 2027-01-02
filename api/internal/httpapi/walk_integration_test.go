@@ -145,6 +145,20 @@ func TestWalkHTTPPostGIS(t *testing.T) {
 		t.Fatal("session replay changed received_at")
 	}
 	put(session, `{"start_datetime":"2026-01-01T10:00:21Z"}`, 409)
+	// 端末の時計が進んでいる場合は、ほかの400と区別できるコードで拒否し、保存しない。
+	futureRequestCtx, cancelFutureRequest := context.WithTimeout(ctx, 10*time.Second)
+	future := sendHTTPPut(futureRequestCtx, client, server.URL, "/sessions/10000000-0000-4000-8000-000000000003", `{"start_datetime":"2999-01-01T00:00:00Z"}`)
+	cancelFutureRequest()
+	if future.err != nil || future.statusCode != http.StatusBadRequest || !strings.Contains(string(future.body), `"code":"future_time"`) {
+		t.Fatalf("future session: status %d, body %s, err %v; want 400 with code future_time", future.statusCode, future.body, future.err)
+	}
+	var futureSessions int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM walk_sessions WHERE id='10000000-0000-4000-8000-000000000003'`).Scan(&futureSessions); err != nil {
+		t.Fatal(err)
+	}
+	if futureSessions != 0 {
+		t.Fatalf("future session was stored: count = %d", futureSessions)
+	}
 	put(otherSession, `{"start_datetime":"2026-01-01T10:00:20Z"}`, 204)
 	put(location, `{"recorded_at":"2026-01-01T10:00:30Z","latitude":35.5,"longitude":139.5,"accuracy_m":3}`, 204)
 	var locationReceived time.Time

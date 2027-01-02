@@ -8,13 +8,19 @@ sealed class SendResult {
   const SendResult();
 }
 
-/// The server accepted the event.
+/// The server accepted the event: the API answered 204.
 final class SendAccepted extends SendResult {
   const SendAccepted();
 }
 
-/// The send failed in a way that may not happen next time: a connection error,
-/// a timeout, a 5xx answer (503 included) or 429.
+/// The send failed in a way that may not happen next time, so the event is
+/// worth sending again.
+///
+/// For example: a connection error, a timeout, a cancelled request, a
+/// certificate error, a 2xx other than 204, a 5xx answer (503 included), a
+/// redirect that nobody
+/// followed, or a 4xx other than 400, 404 and 409, such as 401, 403, 407, 408
+/// or 429. `ApiWalkEventSender` has the full classification.
 final class SendRetryable extends SendResult {
   const SendRetryable(this.reason);
 
@@ -22,12 +28,28 @@ final class SendRetryable extends SendResult {
   final String reason;
 }
 
-/// The server refused the event in a way that sending it again cannot fix:
-/// 400, 409 or another 4xx.
+/// The server refused the event in a way that sending it again cannot fix, or
+/// the event cannot be made into a request at all.
+///
+/// For example: 400, 409, or a payload that cannot be decoded.
+/// `ApiWalkEventSender` has the full classification.
 final class SendRejected extends SendResult {
   const SendRejected(this.reason);
 
   /// Why it was refused, kept on the row for display and debugging.
+  final String reason;
+}
+
+/// The server will take the event later but not yet: a time in it is too far
+/// ahead of the server's clock, because the device's clock is fast.
+///
+/// Sending it again once that time is no longer that far ahead succeeds, so
+/// the event is kept for a later pass. Only the events of the same session
+/// wait for it; other sessions are not held back.
+final class SendDeferred extends SendResult {
+  const SendDeferred(this.reason);
+
+  /// What the server said, kept on the row for display and debugging.
   final String reason;
 }
 

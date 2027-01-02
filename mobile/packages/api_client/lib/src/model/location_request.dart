@@ -11,13 +11,13 @@ part 'location_request.g.dart';
 /// LocationRequest
 ///
 /// Properties:
-/// * [recordedAt] - Device-recorded time in RFC 3339 format; requests more than five minutes in the future are invalid.
+/// * [recordedAt] - Device-recorded time in RFC 3339 format; requests more than five minutes in the future are refused with the code `future_time`.
 /// * [latitude] - Latitude in decimal degrees.
 /// * [longitude] - Longitude in decimal degrees.
 /// * [accuracyM] - Horizontal accuracy in metres.
 @BuiltValue()
 abstract class LocationRequest implements Built<LocationRequest, LocationRequestBuilder> {
-  /// Device-recorded time in RFC 3339 format; requests more than five minutes in the future are invalid.
+  /// Device-recorded time in RFC 3339 format; requests more than five minutes in the future are refused with the code `future_time`.
   @BuiltValueField(wireName: r'recorded_at')
   DateTime get recordedAt;
 
